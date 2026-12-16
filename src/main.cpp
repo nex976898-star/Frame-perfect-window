@@ -5,7 +5,44 @@
 
 using namespace geode::prelude;
 
-// BOTON DEL MENU PRINCIPAL
+// Ventana principal
+class FramePerfectPopup : public Popup {
+protected:
+    bool setup() override {
+        this->setTitle("FramePerfect Alpha");
+
+        auto info = CCLabelBMFont::create(
+            "Analyzer coming soon!",
+            "goldFont.fnt"
+        );
+
+        info->setScale(0.5f);
+        info->setPosition(m_mainLayer->getContentSize() / 2);
+        m_mainLayer->addChild(info);
+
+        return true;
+    }
+
+public:
+    static FramePerfectPopup* create() {
+        auto ret = new FramePerfectPopup();
+
+        if (ret->init(300.f, 180.f)) {
+            ret->autorelease();
+            return ret;
+        }
+
+        delete ret;
+        return nullptr;
+    }
+};
+
+// Abrir ventana
+void openFramePerfect() {
+    FramePerfectPopup::create()->show();
+}
+
+// Botón del menú principal
 class $modify(MyMenuLayer, MenuLayer) {
     bool init() {
         if (!MenuLayer::init()) return false;
@@ -31,15 +68,11 @@ class $modify(MyMenuLayer, MenuLayer) {
     }
 
     void openFrameWindow(CCObject*) {
-        FLAlertLayer::create(
-            "Frame Perfect Window",
-            "The analyzer is coming soon!",
-            "OK"
-        )->show();
+        openFramePerfect();
     }
 };
 
-// BOTON DEL MENU DE PAUSA
+// Botón del menú de pausa
 class $modify(MyPauseLayer, PauseLayer) {
     void customSetup() {
         PauseLayer::customSetup();
@@ -60,27 +93,9 @@ class $modify(MyPauseLayer, PauseLayer) {
             menu->addChild(button);
             menu->updateLayout();
         }
-        else {
-            auto newMenu = CCMenu::create();
-            newMenu->addChild(button);
-
-            auto winSize = CCDirector::get()->getWinSize();
-            newMenu->setPosition(
-                winSize.width - 40.f,
-                 40.f
-            );
-
-            this->addChild(newMenu);
-        }
     }
 
     void openFrameWindow(CCObject*) {
-        FLAlertLayer::create(
-            "Frame Perfect Window",
-            "The analyzer is coming soon!",
-            "OK"
-        )->show();
+        openFramePerfect();
     }
 };
-
-
