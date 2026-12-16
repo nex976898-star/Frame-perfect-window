@@ -5,37 +5,123 @@
 
 using namespace geode::prelude;
 
-// =================================
-// FRAME PERFECT ALPHA - VENTANA
-// =================================
+// =====================================
+// FRAMEPERFECT ALPHA
+// =====================================
 
 class FramePerfectPopup : public Popup {
 protected:
+    CCLabelBMFont* m_modeLabel = nullptr;
+    CCLabelBMFont* m_statusLabel = nullptr;
+
     bool init() {
-        if (!Popup::init(300.f, 180.f))
+        if (!Popup::init(340.f, 270.f))
             return false;
 
         this->setTitle("FramePerfect Alpha");
 
         auto title = CCLabelBMFont::create(
-            "FRAME PERFECT",
+            "FRAME PERFECT ANALYZER",
             "bigFont.fnt"
         );
 
-        title->setScale(0.65f);
-        title->setPosition({150.f, 115.f});
+        title->setScale(0.45f);
+        title->setPosition({170.f, 220.f});
         m_mainLayer->addChild(title);
 
-        auto info = CCLabelBMFont::create(
-            "Analyzer coming soon!",
+        auto subtitle = CCLabelBMFont::create(
+            "RECORD - ANALYZE - SHOWCASE",
             "goldFont.fnt"
         );
 
-        info->setScale(0.5f);
-        info->setPosition({150.f, 75.f});
-        m_mainLayer->addChild(info);
+        subtitle->setScale(0.35f);
+        subtitle->setPosition({170.f, 198.f});
+        m_mainLayer->addChild(subtitle);
+
+        m_modeLabel = CCLabelBMFont::create(
+            "MODE: NORMAL",
+            "bigFont.fnt"
+        );
+
+        m_modeLabel->setScale(0.45f);
+        m_modeLabel->setPosition({170.f, 165.f});
+        m_mainLayer->addChild(m_modeLabel);
+
+        m_statusLabel = CCLabelBMFont::create(
+            "WAITING FOR RECORDING",
+            "goldFont.fnt"
+        );
+
+        m_statusLabel->setScale(0.38f);
+        m_statusLabel->setPosition({170.f, 48.f});
+        m_mainLayer->addChild(m_statusLabel);
+
+        auto menu = CCMenu::create();
+        menu->setPosition({0.f, 0.f});
+        m_mainLayer->addChild(menu);
+
+        addButton(menu, "RECORD", 90.f, 135.f,
+            menu_selector(FramePerfectPopup::onRecord));
+
+        addButton(menu, "SAVE", 250.f, 135.f,
+            menu_selector(FramePerfectPopup::onSave));
+
+        addButton(menu, "RECORDINGS", 170.f, 108.f,
+            menu_selector(FramePerfectPopup::onRecordings));
+
+        addButton(menu, "FAST", 75.f, 75.f,
+            menu_selector(FramePerfectPopup::onFast));
+
+        addButton(menu, "NORMAL", 170.f, 75.f,
+            menu_selector(FramePerfectPopup::onNormal));
+
+        addButton(menu, "PERFECT", 265.f, 75.f,
+            menu_selector(FramePerfectPopup::onPerfect));
+
+        addButton(menu, "ANALYZE", 95.f, 22.f,
+            menu_selector(FramePerfectPopup::onAnalyze));
+
+        addButton(menu, "START", 245.f, 22.f,
+            menu_selector(FramePerfectPopup::onStart));
 
         return true;
+    }
+
+    void addButton(
+        CCMenu* menu,
+        const char* text,
+        float x,
+        float y,
+        SEL_MenuHandler callback
+    ) {
+        auto label = CCLabelBMFont::create(
+            text,
+            "bigFont.fnt"
+        );
+
+        label->setScale(0.42f);
+
+        auto button = CCMenuItemLabel::create(
+            label,
+            this,
+            callback
+        );
+
+        button->setPosition({x, y});
+        menu->addChild(button);
+    }
+
+    void showStatus(const char* message) {
+        if (m_statusLabel)
+            m_statusLabel->setString(message);
+    }
+
+    void showPending(const char* feature) {
+        FLAlertLayer::create(
+            "FramePerfect Alpha",
+            feature,
+            "OK"
+        )->show();
     }
 
 public:
@@ -50,19 +136,71 @@ public:
         delete ret;
         return nullptr;
     }
+
+    void onRecord(CCObject*) {
+        showStatus("RECORD ENGINE NOT CONNECTED");
+        showPending(
+            "RECORD: Practice recording is not implemented yet."
+        );
+    }
+
+    void onSave(CCObject*) {
+        showStatus("SAVE ENGINE NOT CONNECTED");
+        showPending(
+            "SAVE: Recording storage is not implemented yet."
+        );
+    }
+
+    void onRecordings(CCObject*) {
+        showPending(
+            "RECORDINGS: Saved recordings will appear here."
+        );
+    }
+
+    void onFast(CCObject*) {
+        m_modeLabel->setString("MODE: FAST");
+        showStatus("FAST SELECTED");
+    }
+
+    void onNormal(CCObject*) {
+        m_modeLabel->setString("MODE: NORMAL");
+        showStatus("NORMAL SELECTED");
+    }
+
+    void onPerfect(CCObject*) {
+        m_modeLabel->setString("MODE: PERFECT");
+        showStatus("PERFECT SELECTED");
+    }
+
+    void onAnalyze(CCObject*) {
+        showStatus("ANALYZER NOT CONNECTED");
+        showPending(
+            "ANALYZE: The real Frame Window analyzer is still being developed."
+        );
+    }
+
+    void onStart(CCObject*) {
+        showStatus("SHOWCASE NOT CONNECTED");
+        showPending(
+            "START: The Frame Window showcase is still being developed."
+        );
+    }
 };
 
-// =================================
-// ABRIR VENTANA
-// =================================
+// =====================================
+// OPEN FRAMEPERFECT
+// =====================================
 
 void openFramePerfect() {
-    FramePerfectPopup::create()->show();
+    auto popup = FramePerfectPopup::create();
+
+    if (popup)
+        popup->show();
 }
 
-// =================================
-// BOTON MENU PRINCIPAL
-// =================================
+// =====================================
+// MAIN MENU BUTTON
+// =====================================
 
 class $modify(MyMenuLayer, MenuLayer) {
     bool init() {
@@ -96,9 +234,9 @@ class $modify(MyMenuLayer, MenuLayer) {
     }
 };
 
-// =================================
-// BOTON MENU DE PAUSA
-// =================================
+// =====================================
+// PAUSE MENU BUTTON
+// =====================================
 
 class $modify(MyPauseLayer, PauseLayer) {
     void customSetup() {
@@ -142,3 +280,4 @@ class $modify(MyPauseLayer, PauseLayer) {
         openFramePerfect();
     }
 };
+
