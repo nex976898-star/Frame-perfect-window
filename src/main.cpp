@@ -67,7 +67,7 @@ class $modify(MyPauseLayer, PauseLayer) {
             auto winSize = CCDirector::get()->getWinSize();
             newMenu->setPosition(
                 winSize.width - 40.f,
-                winSize.height - 40.f
+                 40.f
             );
 
             this->addChild(newMenu);
