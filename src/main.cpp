@@ -5,11 +5,26 @@
 
 using namespace geode::prelude;
 
-// Ventana principal
+// =================================
+// FRAME PERFECT ALPHA - VENTANA
+// =================================
+
 class FramePerfectPopup : public Popup {
 protected:
-    bool setup() override {
+    bool init() {
+        if (!Popup::init(300.f, 180.f))
+            return false;
+
         this->setTitle("FramePerfect Alpha");
+
+        auto title = CCLabelBMFont::create(
+            "FRAME PERFECT",
+            "bigFont.fnt"
+        );
+
+        title->setScale(0.65f);
+        title->setPosition({150.f, 115.f});
+        m_mainLayer->addChild(title);
 
         auto info = CCLabelBMFont::create(
             "Analyzer coming soon!",
@@ -17,7 +32,7 @@ protected:
         );
 
         info->setScale(0.5f);
-        info->setPosition(m_mainLayer->getContentSize() / 2);
+        info->setPosition({150.f, 75.f});
         m_mainLayer->addChild(info);
 
         return true;
@@ -27,7 +42,7 @@ public:
     static FramePerfectPopup* create() {
         auto ret = new FramePerfectPopup();
 
-        if (ret->init(300.f, 180.f)) {
+        if (ret->init()) {
             ret->autorelease();
             return ret;
         }
@@ -37,15 +52,22 @@ public:
     }
 };
 
-// Abrir ventana
+// =================================
+// ABRIR VENTANA
+// =================================
+
 void openFramePerfect() {
     FramePerfectPopup::create()->show();
 }
 
-// Botón del menú principal
+// =================================
+// BOTON MENU PRINCIPAL
+// =================================
+
 class $modify(MyMenuLayer, MenuLayer) {
     bool init() {
-        if (!MenuLayer::init()) return false;
+        if (!MenuLayer::init())
+            return false;
 
         auto menu = this->getChildByID("bottom-menu");
 
@@ -54,14 +76,16 @@ class $modify(MyMenuLayer, MenuLayer) {
                 "GJ_likeBtn_001.png"
             );
 
-            auto button = CCMenuItemSpriteExtra::create(
-                sprite,
-                this,
-                menu_selector(MyMenuLayer::openFrameWindow)
-            );
+            if (sprite) {
+                auto button = CCMenuItemSpriteExtra::create(
+                    sprite,
+                    this,
+                    menu_selector(MyMenuLayer::openFrameWindow)
+                );
 
-            menu->addChild(button);
-            menu->updateLayout();
+                menu->addChild(button);
+                menu->updateLayout();
+            }
         }
 
         return true;
@@ -72,7 +96,10 @@ class $modify(MyMenuLayer, MenuLayer) {
     }
 };
 
-// Botón del menú de pausa
+// =================================
+// BOTON MENU DE PAUSA
+// =================================
+
 class $modify(MyPauseLayer, PauseLayer) {
     void customSetup() {
         PauseLayer::customSetup();
@@ -80,6 +107,9 @@ class $modify(MyPauseLayer, PauseLayer) {
         auto sprite = CCSprite::createWithSpriteFrameName(
             "GJ_likeBtn_001.png"
         );
+
+        if (!sprite)
+            return;
 
         auto button = CCMenuItemSpriteExtra::create(
             sprite,
@@ -92,6 +122,19 @@ class $modify(MyPauseLayer, PauseLayer) {
         if (menu) {
             menu->addChild(button);
             menu->updateLayout();
+        }
+        else {
+            auto newMenu = CCMenu::create();
+            newMenu->addChild(button);
+
+            auto winSize = CCDirector::get()->getWinSize();
+
+            newMenu->setPosition({
+                winSize.width - 40.f,
+                40.f
+            });
+
+            this->addChild(newMenu);
         }
     }
 
