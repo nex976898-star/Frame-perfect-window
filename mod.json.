@@ -1,0 +1,11 @@
+{
+  "geode": "6.1.0",
+  "gd": {
+    "android": "2.2091"
+  },
+  "id": "dylan.frameperfect",
+  "name": "Frame Perfect Window",
+  "version": "v0.1.0",
+  "developer": "Dylan",
+  "description": "Frame analysis and alternation tools for Geometry Dash."
+}
