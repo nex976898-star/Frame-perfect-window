@@ -4,6 +4,7 @@
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
 #include <gdr/gdr.hpp>
+#include <asp/fs/std.hpp>
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
@@ -42,7 +43,7 @@ static std::vector<std::filesystem::path> findMacros() {
         dirs::getModsSaveDir() / "eclipse.eclipse-menu" / "replays"
     }) {
         std::error_code ec;
-        for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+        for (std::filesystem::directory_iterator it(dir.toStdPath(), ec), end; !ec && it != end; it.increment(ec))
             if (it->path().extension() == ".gdr2") out.push_back(it->path());
     }
     std::sort(out.begin(), out.end());
@@ -52,7 +53,7 @@ static std::vector<std::filesystem::path> findMacros() {
 static std::string importNext() {
     auto files = findMacros();
     if (files.empty()) return "No encontre archivos .gdr2.\nCopialos en:\n" +
-        utils::string::pathToString(Mod::get()->getSaveDir());
+        std::string(Mod::get()->getSaveDir().string());
 
     auto path = files[g_file++ % files.size()];
     std::ifstream file(path, std::ios::binary);
@@ -74,7 +75,8 @@ static std::string importNext() {
         if (g_macro[i].down) g_presses.push_back(i);
 
     return fmt::format("{}\nClicks: {}",
-        utils::string::pathToString(path.filename()), g_presses.size());
+        std::string(asp::fs::Path::fromStdPath(path.filename()).string()),
+        g_presses.size());
 }
 
 // ---------------- Visual ----------------
@@ -355,3 +357,4 @@ class $modify(FPPauseLayer, PauseLayer) {
     }
     void onFP(CCObject*) { if (auto p = FPPopup::create()) p->show(); }
 };
+
