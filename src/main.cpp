@@ -139,7 +139,7 @@ static void clearMarks(PlayLayer* pl) {
 }
 
 static void updateHUD(PlayLayer* pl) {
-    float top = CCDirector::get()->getWinSize().height - 10.f;
+    float top = CCDirector::get()->getWinSize().height - 80.f;
     for (int i = 0; i < 7; ++i) {
         auto id = fmt::format("fp-row-{}", i);
         auto label = static_cast<CCLabelBMFont*>(pl->getChildByID(id));
@@ -153,7 +153,7 @@ static void updateHUD(PlayLayer* pl) {
             pl->addChild(label, 1000);
         }
         label->setString(fmt::format("{}: {}", ROWS[i].name, countRow(ROWS[i], g_watch ? g_shown : SIZE_MAX)).c_str());
-        label->setVisible(g_hud);
+        label->setVisible(g_hud && (g_watch || g_scan));
     }
 }
 
@@ -198,12 +198,15 @@ static void showProgress(PlayLayer* pl) {
     float spent = std::chrono::duration<float>(std::chrono::steady_clock::now() - g_scanStart).count();
     auto eta = g_click == 0 ? std::string("?")
         : fmt::format("{}s", int(spent / g_click * (g_presses.size() - g_click)));
-    add(fmt::format("Contando.. {}/{}", g_click, g_presses.size()), size.width / 2, 50.f, 0.45f);
+    add(g_side == 0 ? fmt::format("Revisando el bot.. {}%", int(pl->getCurrentPercent()))
+        : fmt::format("Contando.. {}/{}", g_click, g_presses.size()), size.width / 2, 50.f, 0.45f);
     add(fmt::format("ETA ~{}", eta), size.width / 2, 33.f, 0.45f);
     add(fmt::format("click {} | prueba {} | frame {} | toca para cancelar",
         g_click + 1, g_side == 0 ? 0 : g_offset, frameNow(pl)), size.width / 2, 12.f, 0.25f);
     pl->addChild(node, 999);
 }
+
+static void openMenu();
 
 // Termina: quita la pantalla, reinicia y pausa para que no se trabe
 static void finishScan(PlayLayer* pl, char const* title, char const* text) {
@@ -212,6 +215,7 @@ static void finishScan(PlayLayer* pl, char const* title, char const* text) {
     pl->resetLevel();
     updateHUD(pl);
     pl->pauseGame(false);
+    openMenu();
     FLAlertLayer::create(title, text, "OK")->show();
 }
 
@@ -221,7 +225,7 @@ static void finishScan(PlayLayer* pl, char const* title, char const* text) {
 static bool prepareRun() {
     g_run = g_macro;
     if (g_side == 0) {
-        g_end = g_macro.back().frame + 240;
+        g_end = INT64_MAX / 2; // la revision termina al final del nivel
         return true;
     }
     size_t i = g_presses[g_click];
@@ -265,7 +269,8 @@ static void startRun(PlayLayer* pl) {
 static void nextRun(PlayLayer* pl, bool survived) {
     if (g_side == 0) {
         if (!survived) {
-            finishScan(pl, "Error", "La macro original muere. No se puede analizar.");
+            int percent = static_cast<int>(pl->getCurrentPercent());
+            finishScan(pl, "El bot murio", fmt::format("Murio en {}%. No se analizo.", percent).c_str());
             return;
         }
         g_side = -1; g_offset = -1; g_window = 1;
@@ -348,7 +353,7 @@ class $modify(FPPlayLayer, PlayLayer) {
             g_lastFrame = frame;
             if (m_player1 && m_player1->m_isDead) g_dead = true;
             // al final del nivel el reloj se detiene: eso tambien cuenta
-            if (this->getCurrentPercent() >= 99.f || g_stall > 120 || ++g_ticks > g_end / 4 + 1200)
+            if (this->getCurrentPercent() >= 99.f || g_stall > 120 || ++g_ticks > (g_side == 0 ? g_macro.back().frame : g_end) / 4 + (g_side == 0 ? 14400 : 1200))
                 g_done = true;
             if (g_dead || g_done || frame >= g_end)
                 nextRun(this, !g_dead);
@@ -469,13 +474,17 @@ protected:
     bool init() {
         if (!Popup::init(420.f, 280.f)) return false;
         this->setTitle("FramePerfect");
+        auto back = CCLayerGradient::create({35, 20, 90, 255}, {10, 110, 140, 255});
+        back->setContentSize({404.f, 264.f});
+        back->setPosition({8.f, 8.f});
+        m_mainLayer->addChild(back, -1);
         m_body = CCNode::create();
         m_mainLayer->addChild(m_body);
         rebuild();
         return true;
     }
-    void panel(float x, float y, float w, float h) {
-        auto box = CCLayerColor::create({20, 15, 45, 150}, w, h);
+    void panel(float x, float y, float w, float h, ccColor4B color = {5, 5, 30, 150}) {
+        auto box = CCLayerColor::create(color, w, h);
         box->setPosition({x, y});
         m_body->addChild(box);
     }
@@ -488,8 +497,9 @@ protected:
         m_body->addChild(label);
     }
     CCMenuItemSpriteExtra* button(std::string const& value, float x, float y,
-                                  SEL_MenuHandler callback, float scale = 0.7f) {
-        auto sprite = ButtonSprite::create(value.c_str());
+                                  SEL_MenuHandler callback, float scale = 0.7f,
+                                  char const* texture = "GJ_button_02.png") {
+        auto sprite = ButtonSprite::create(value.c_str(), "bigFont.fnt", texture, 1.f);
         sprite->setScale(scale);
         auto item = CCMenuItemSpriteExtra::create(sprite, this, callback);
         item->setPosition({x, y});
@@ -509,9 +519,10 @@ protected:
         char const* tabs[] = {"Contador", "Macro", "HUD", "Ajustes"};
         for (int i = 0; i < 4; ++i) {
             auto item = button(tabs[i], 60.f + i * 100.f, 230.f,
-                menu_selector(FPPopup::onTab), 0.55f);
+                menu_selector(FPPopup::onTab), 0.55f,
+                i == m_tab ? "GJ_button_03.png" : "GJ_button_04.png");
             item->setTag(i);
-            if (i == m_tab) panel(25.f + i * 100.f, 213.f, 70.f, 3.f);
+            if (i == m_tab) panel(25.f + i * 100.f, 213.f, 70.f, 3.f, {255, 90, 200, 255});
         }
 
         bool done = !g_presses.empty() && g_windows.size() == g_presses.size();
@@ -524,12 +535,17 @@ protected:
             panel(15.f, 15.f, 145.f, 160.f);
             for (int i = 0; i < 7; ++i) {
                 float y = 163.f - i * 22.f;
-                text(ROWS[i].name, 45.f, y, 0.4f, ROWS[i].color);
+                auto c = ROWS[i].color;
+                panel(20.f, y - 10.f, 135.f, 20.f, {c.r, c.g, c.b, 55});
+                panel(20.f, y - 10.f, 5.f, 20.f, {c.r, c.g, c.b, 255});
+                text(ROWS[i].name, 55.f, y, 0.4f, c);
                 text(done ? std::to_string(countRow(ROWS[i])) : "-", 135.f, y, 0.4f);
             }
             button(g_scan ? "DETENER" : "ANALIZAR", 287.f, 150.f,
-                menu_selector(FPPopup::onAnalyze), 1.f);
-            button(g_watch ? "Salir de Ver" : "Ver", 287.f, 100.f, menu_selector(FPPopup::onWatch));
+                menu_selector(FPPopup::onAnalyze), 1.f,
+                g_scan ? "GJ_button_06.png" : "GJ_button_01.png");
+            button(g_watch ? "Salir de Ver" : "Ver", 287.f, 100.f, menu_selector(FPPopup::onWatch),
+                0.8f, "GJ_button_03.png");
             text("Modo", 215.f, 45.f, 0.4f);
             button(g_fast ? "Fast" : "Normal", 330.f, 45.f, menu_selector(FPPopup::onMode));
         } else if (m_tab == 1) {
@@ -550,7 +566,8 @@ protected:
     void toggle(char const* name, bool on, int tag, float y) {
         panel(40.f, y - 18.f, 340.f, 36.f);
         text(name, 150.f, y, 0.45f);
-        button(on ? "SI" : "NO", 330.f, y, menu_selector(FPPopup::onToggle))->setTag(tag);
+        button(on ? "SI" : "NO", 330.f, y, menu_selector(FPPopup::onToggle), 0.7f,
+            on ? "GJ_button_01.png" : "GJ_button_06.png")->setTag(tag);
     }
     bool ready() {
         char const* why = !PlayLayer::get() ? "Entra a un nivel primero"
@@ -630,6 +647,10 @@ public:
     }
 };
 
+static void openMenu() {
+    if (auto popup = FPPopup::create()) popup->show();
+}
+
 // Cambia estos 3 valores por los del cubo que quieras
 static constexpr int ICON_ID = 1;
 static const ccColor3B ICON_COLOR1 = {255, 255, 255};
@@ -672,4 +693,4 @@ class $modify(FPPauseLayer, PauseLayer) {
     }
     void onFP(CCObject*) { if (auto p = FPPopup::create()) p->show(); }
 };
-
+ 
