@@ -3,644 +3,355 @@
 #include <Geode/modify/PauseLayer.hpp>
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
-
-#include <fstream>
-#include <sstream>
-#include <vector>
-#include <string>
-#include <cstdint>
+#include <gdr/gdr.hpp>
 #include <algorithm>
-#include <iomanip>
-#include <limits>
-#include <map>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <iterator>
 
 using namespace geode::prelude;
 
-// ============================================================
-// FRAMEPERFECT ALPHA - V3 CORE
-// Recording + CSV + GDR2 import + timing analysis
-// This mod analyzes inputs. It does NOT implement CBF physics.
-// ============================================================
-
-struct RecordedInput {
-    uint64_t frame = 0;
-    int button = 1;
-    bool down = false;
-    bool player1 = true;
+struct FPReplay : gdr::Replay<FPReplay, gdr::Input<>> {
+    FPReplay() : Replay("FramePerfect", 1) {}
 };
 
-enum class AnalysisMode { FAST, NORMAL, PERFECT };
-enum class TimingGrade { PERFECT, VERY_GOOD, GOOD, DIFFICULT };
+struct Ev { int64_t frame; int button; bool down; bool p1; };
 
-static std::vector<RecordedInput> g_inputs;
-static bool g_recordRequested = false;
-static bool g_recording = false;
-static uint64_t g_frame = 0;
-static AnalysisMode g_mode = AnalysisMode::NORMAL;
-static std::string g_importInfo;
+static std::vector<Ev> g_macro;       // macro original
+static std::vector<Ev> g_run;         // macro que se está reproduciendo
+static std::vector<size_t> g_presses; // índices de los clicks en g_macro
+static std::vector<int> g_windows;    // ventana de cada click
+static size_t g_next = 0, g_file = 0, g_click = 0;
+static bool g_fast = true, g_watch = false, g_scan = false;
+static bool g_dead = false, g_done = false;
+static int g_side = 0, g_offset = 0, g_window = 1; // side: 0 base, -1 antes, 1 después
+static int64_t g_end = 0;
 
-static const char* modeName() {
-    switch (g_mode) {
-        case AnalysisMode::FAST: return "FAST";
-        case AnalysisMode::NORMAL: return "NORMAL";
-        case AnalysisMode::PERFECT: return "PERFECT";
+static int64_t frameNow(GJBaseGameLayer* l) {
+    return std::llround(l->m_gameState.m_levelTime * 240.0);
+}
+static int maxSide() { return g_fast ? 6 : 16; }
+
+// ---------------- Importar ----------------
+
+static std::vector<std::filesystem::path> findMacros() {
+    std::vector<std::filesystem::path> out;
+    for (auto const& dir : {
+        Mod::get()->getSaveDir(),
+        dirs::getModsSaveDir() / "eclipse.eclipse-menu" / "replays"
+    }) {
+        std::error_code ec;
+        for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+            if (it->path().extension() == ".gdr2") out.push_back(it->path());
     }
-    return "NORMAL";
+    std::sort(out.begin(), out.end());
+    return out;
 }
 
-static void changeMode() {
-    switch (g_mode) {
-        case AnalysisMode::FAST: g_mode = AnalysisMode::NORMAL; break;
-        case AnalysisMode::NORMAL: g_mode = AnalysisMode::PERFECT; break;
-        case AnalysisMode::PERFECT: g_mode = AnalysisMode::FAST; break;
-    }
-}
+static std::string importNext() {
+    auto files = findMacros();
+    if (files.empty()) return "No encontre archivos .gdr2.\nCopialos en:\n" +
+        utils::string::pathToString(Mod::get()->getSaveDir());
 
-static std::string savePath(const char* name) {
-    return (Mod::get()->getSaveDir() / name).string();
-}
-
-static bool saveRecording() {
-    std::ofstream file(savePath("recording.csv"), std::ios::out | std::ios::trunc);
-    if (!file.is_open()) return false;
-    file << "frame,button,action,player\n";
-    for (const auto& e : g_inputs) {
-        file << e.frame << ',' << e.button << ','
-             << (e.down ? "DOWN" : "UP") << ','
-             << (e.player1 ? 1 : 2) << '\n';
-    }
-    file.flush();
-    return file.good();
-}
-
-static bool loadCSV(const std::string& path, std::vector<RecordedInput>& output) {
-    std::ifstream file(path);
-    if (!file.is_open()) return false;
-    std::string line;
-    if (!std::getline(file, line)) return false;
-    std::vector<RecordedInput> temp;
-    while (std::getline(file, line)) {
-        std::stringstream ss(line);
-        std::string f, b, a, p;
-        if (!std::getline(ss, f, ',') || !std::getline(ss, b, ',') ||
-            !std::getline(ss, a, ',') || !std::getline(ss, p)) continue;
-        try {
-            RecordedInput e;
-            e.frame = std::stoull(f);
-            e.button = std::stoi(b);
-            e.down = (a == "DOWN");
-            e.player1 = (std::stoi(p) == 1);
-            temp.push_back(e);
-        } catch (...) { continue; }
-    }
-    if (temp.empty()) return false;
-    std::stable_sort(temp.begin(), temp.end(), [](const auto& a, const auto& b) {
-        return a.frame < b.frame;
-    });
-    output = std::move(temp);
-    return true;
-}
-
-// ------------------------ GDR2 binary reader ------------------------
-// GDR v2 layout: header, metadata, deaths, P1/P2 input streams.
-// The parser safely skips unknown replay/input extension payloads.
-
-class GDRReader {
-    std::vector<uint8_t> m_data;
-    size_t m_pos = 0;
-public:
-    explicit GDRReader(std::vector<uint8_t> data) : m_data(std::move(data)) {}
-
-    bool readByte(uint8_t& out) {
-        if (m_pos >= m_data.size()) return false;
-        out = m_data[m_pos++];
-        return true;
-    }
-
-    bool readVarint(uint64_t& out) {
-        out = 0;
-        unsigned shift = 0;
-        for (int i = 0; i < 10; ++i) {
-            uint8_t byte;
-            if (!readByte(byte)) return false;
-            if (shift == 63 && (byte & 0x7e)) return false;
-            out |= uint64_t(byte & 0x7f) << shift;
-            if (!(byte & 0x80)) return true;
-            shift += 7;
-        }
-        return false;
-    }
-
-    bool readCString(std::string& out) {
-        out.clear();
-        while (m_pos < m_data.size()) {
-            uint8_t c = m_data[m_pos++];
-            if (c == 0) return true;
-            if (out.size() >= 1024 * 1024) return false;
-            out.push_back(static_cast<char>(c));
-        }
-        return false;
-    }
-
-    bool skip(uint64_t amount) {
-        if (amount > m_data.size() - m_pos) return false;
-        m_pos += static_cast<size_t>(amount);
-        return true;
-    }
-
-    bool readBool(bool& out) {
-        uint8_t b;
-        if (!readByte(b)) return false;
-        if (b > 1) return false;
-        out = b != 0;
-        return true;
-    }
-
-    // GDR2 input packing is special: the first byte uses bit 0 as
-    // continuation, bit 1 as DOWN, and the remaining high bits as delta.
-    // Continuation bytes then use ordinary 7-bit LEB128 chunks.
-    bool readPackedInput(bool platformer, uint64_t& delta, bool& down, int& button) {
-        uint8_t first;
-        if (!readByte(first)) return false;
-        down = (first & 0x02) != 0;
-        unsigned initialBits = platformer ? 4u : 6u;
-        unsigned shift = initialBits;
-        delta = platformer ? uint64_t(first >> 4) : uint64_t(first >> 2);
-        button = platformer ? int((first >> 2) & 0x03) : 1;
-        bool more = (first & 0x01) != 0;
-        for (int i = 0; more && i < 9; ++i) {
-            uint8_t next;
-            if (!readByte(next) || shift >= 64) return false;
-            uint64_t chunk = uint64_t(next & 0x7f);
-            if (chunk > (UINT64_MAX >> shift)) return false;
-            delta |= chunk << shift;
-            more = (next & 0x80) != 0;
-            shift += 7;
-        }
-        return !more;
-    }
-
-    bool import(std::vector<RecordedInput>& output, std::string& details) {
-        uint8_t magic[3];
-        if (!readByte(magic[0]) || !readByte(magic[1]) || !readByte(magic[2]))
-            return fail(details, "File too short.");
-        if (magic[0] != 'G' || magic[1] != 'D' || magic[2] != 'R')
-            return fail(details, "Invalid GDR signature.");
-
-        uint64_t version = 0;
-        if (!readVarint(version) || version != 2)
-            return fail(details, "Unsupported GDR version (expected version 2).");
-
-        std::string inputTag, author, description, botName, levelName;
-        if (!readCString(inputTag) || !readCString(author) || !readCString(description))
-            return fail(details, "Invalid GDR2 header/metadata strings.");
-
-        uint64_t duration, gameVersion, tps, seed, coins;
-        bool ldm, platformer;
-        if (!readVarint(duration) || !readVarint(gameVersion) || !readVarint(tps) ||
-            !readVarint(seed) || !readVarint(coins) || !readBool(ldm) ||
-            !readBool(platformer) || !readCString(botName))
-            return fail(details, "Invalid GDR2 metadata.");
-
-        uint64_t botVersion, levelID, extensionSize;
-        if (!readVarint(botVersion) || !readVarint(levelID) || !readCString(levelName) ||
-            !readVarint(extensionSize) || !skip(extensionSize))
-            return fail(details, "Invalid GDR2 extension metadata.");
-
-        uint64_t deathCount;
-        if (!readVarint(deathCount) || deathCount > 10000000)
-            return fail(details, "Invalid death-frame section.");
-        uint64_t deathFrame = 0;
-        for (uint64_t i = 0; i < deathCount; ++i) {
-            uint64_t delta;
-            if (!readVarint(delta) || delta > UINT64_MAX - deathFrame)
-                return fail(details, "Corrupt death-frame data.");
-            deathFrame += delta;
-        }
-
-        uint64_t inputCount, p1Count;
-        if (!readVarint(inputCount) || !readVarint(p1Count) ||
-            inputCount > 10000000 || p1Count > inputCount)
-            return fail(details, "Invalid input counts.");
-
-        std::vector<RecordedInput> parsed;
-        parsed.reserve(static_cast<size_t>(inputCount));
-        uint64_t frameP1 = 0, frameP2 = 0;
-
-        for (uint64_t i = 0; i < inputCount; ++i) {
-            uint64_t delta = 0;
-            bool down = false;
-            int button = 1;
-            if (!readPackedInput(platformer, delta, down, button))
-                return fail(details, "Truncated or invalid packed GDR2 input.");
-            bool p1 = i < p1Count;
-            uint64_t& currentFrame = p1 ? frameP1 : frameP2;
-            if (delta > UINT64_MAX - currentFrame)
-                return fail(details, "GDR2 frame counter overflow.");
-            currentFrame += delta;
-
-            // Unknown input tags may carry per-input extension blocks.
-            if (!inputTag.empty()) {
-                uint64_t inputExtSize;
-                if (!readVarint(inputExtSize) || !skip(inputExtSize))
-                    return fail(details, "Invalid per-input extension.");
-            }
-
-            if (button == 0) button = 1; // fallback for unknown/empty platformer button id
-            parsed.push_back({ currentFrame, button, down, p1 });
-        }
-
-        std::stable_sort(parsed.begin(), parsed.end(), [](const auto& a, const auto& b) {
-            return a.frame < b.frame;
-        });
-        output = std::move(parsed);
-
-        std::ostringstream info;
-        info << "GDR2 IMPORTED\n\n";
-        info << "AUTHOR: " << author << "\n";
-        info << "BOT: " << botName << "\n";
-        info << "LEVEL: " << levelName << "\n";
-        info << "LEVEL ID: " << levelID << "\n";
-        info << "GAME VERSION: " << gameVersion << "\n";
-        info << "TPS: " << tps << "\n";
-        info << "DURATION: " << duration << " frames\n";
-        info << "PLATFORMER: " << (platformer ? "YES" : "NO") << "\n";
-        info << "INPUTS: " << inputCount << "\n";
-        info << "P1 INPUTS: " << p1Count << "\n";
-        info << "DEATHS: " << deathCount << "\n";
-        info << "\nImported for analysis only.";
-        details = info.str();
-        return true;
-    }
-
-private:
-    static bool fail(std::string& out, const char* why) {
-        out = std::string("GDR2 IMPORT FAILED\n\n") + why;
-        return false;
-    }
-};
-
-static bool importGDR2FromSaveFolder(std::string& details) {
-    std::ifstream file(savePath("import.gdr2"), std::ios::binary);
-    if (!file.is_open()) {
-        details = "Could not find import.gdr2.\n\nCopy your Eclipse .gdr2 file into the FramePerfect save folder and rename it import.gdr2.";
-        return false;
-    }
+    auto path = files[g_file++ % files.size()];
+    std::ifstream file(path, std::ios::binary);
     std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(file)), {});
-    if (bytes.empty() || bytes.size() > 64 * 1024 * 1024) {
-        details = "File is empty or larger than 64 MB.";
-        return false;
+    auto res = FPReplay::importData(bytes);
+    if (!res.isOk()) return "GDR2 invalido";
+    auto replay = res.unwrap();
+    if (replay.framerate <= 0) return "FPS invalidos";
+
+    g_macro.clear(); g_presses.clear(); g_windows.clear();
+    g_scan = g_watch = false;
+    for (auto const& in : replay.inputs) {
+        int64_t f = std::llround(in.frame * 240.0 / replay.framerate);
+        g_macro.push_back({f, static_cast<int>(in.button), in.down, !in.player2});
     }
-    GDRReader reader(std::move(bytes));
-    std::vector<RecordedInput> imported;
-    if (!reader.import(imported, details)) return false;
-    if (imported.empty()) {
-        details = "GDR2 parsed, but it contains no input events.";
-        return false;
+    std::stable_sort(g_macro.begin(), g_macro.end(),
+        [](Ev const& a, Ev const& b) { return a.frame < b.frame; });
+    for (size_t i = 0; i < g_macro.size(); ++i)
+        if (g_macro[i].down) g_presses.push_back(i);
+
+    return fmt::format("{}\nClicks: {}",
+        utils::string::pathToString(path.filename()), g_presses.size());
+}
+
+// ---------------- Visual ----------------
+
+static void clearMarks(PlayLayer* pl) {
+    while (auto n = pl->m_objectLayer->getChildByID("fp-mark"))
+        n->removeFromParent();
+}
+
+static void updateHUD(PlayLayer* pl) {
+    struct Row { int min, max; ccColor3B color; };
+    static const Row rows[] = {
+        {1,1,{255,70,70}}, {2,2,{255,160,60}}, {3,3,{255,240,90}},
+        {4,4,{255,255,255}}, {5,6,{110,255,130}},
+        {7,8,{110,200,255}}, {9,99,{150,130,255}}
+    };
+    float top = CCDirector::get()->getWinSize().height - 10.f;
+    for (int i = 0; i < 7; ++i) {
+        auto const& r = rows[i];
+        int count = std::count_if(g_windows.begin(), g_windows.end(),
+            [&](int w) { return w >= r.min && w <= r.max; });
+        auto text = r.max == 99 ? fmt::format("{}+: {}", r.min, count)
+            : r.min == r.max ? fmt::format("{}: {}", r.min, count)
+            : fmt::format("{}-{}: {}", r.min, r.max, count);
+        auto id = fmt::format("fp-row-{}", i);
+        auto label = static_cast<CCLabelBMFont*>(pl->getChildByID(id));
+        if (!label) {
+            label = CCLabelBMFont::create("", "bigFont.fnt");
+            label->setID(id);
+            label->setScale(0.3f);
+            label->setAnchorPoint({0.f, 1.f});
+            label->setPosition({5.f, top - i * 12.f});
+            label->setColor(r.color);
+            pl->addChild(label, 1000);
+        }
+        label->setString(text.c_str());
     }
-    g_inputs = std::move(imported);
-    g_recording = false;
-    g_recordRequested = false;
-    g_importInfo = details;
+}
+
+static void showWindow(PlayLayer* pl, CCPoint pos, int window) {
+    auto color = window == 1 ? ccc4f(1, 0, 0, 1)
+        : window <= 3 ? ccc4f(1, 1, 0, 1) : ccc4f(0, 1, 0, 1);
+    auto mark = CCNode::create();
+    mark->setID("fp-mark");
+    mark->setPosition(pos);
+    auto circle = CCDrawNode::create();
+    circle->drawCircle({0.f, 0.f}, 18.f, {0, 0, 0, 0}, 1.5f, color, 32);
+    mark->addChild(circle);
+    auto label = CCLabelBMFont::create(std::to_string(window).c_str(), "bigFont.fnt");
+    label->setScale(0.4f);
+    mark->addChild(label);
+    pl->m_objectLayer->addChild(mark, 1000);
+    FMODAudioEngine::sharedEngine()->playEffect(
+        "playSound_01.ogg", 0.8f + std::min(window, 12) * 0.08f, 0.f, 0.7f);
+}
+
+// ---------------- Motor de analisis ----------------
+
+// Prepara el siguiente intento: mueve el click actual (y su soltar)
+static bool prepareRun() {
+    g_run = g_macro;
+    if (g_side == 0) {
+        g_end = g_macro.back().frame + 240;
+        return true;
+    }
+    size_t i = g_presses[g_click];
+    auto const press = g_macro[i];
+    size_t release = i;
+    for (size_t j = i + 1; j < g_macro.size(); ++j)
+        if (!g_macro[j].down && g_macro[j].button == press.button && g_macro[j].p1 == press.p1) {
+            release = j; break;
+        }
+    int64_t moved = press.frame + g_offset;
+    if (moved < 0) return false;
+    for (size_t j = 0; j < i; ++j) // no cruzar el evento anterior
+        if (g_macro[j].button == press.button && g_macro[j].p1 == press.p1 && g_macro[j].frame >= moved)
+            return false;
+    g_run[i].frame = moved;
+    if (release != i) {
+        g_run[release].frame += g_offset;
+        for (size_t j = release + 1; j < g_macro.size(); ++j)
+            if (g_macro[j].button == press.button && g_macro[j].p1 == press.p1 &&
+                g_macro[j].frame <= g_run[release].frame)
+                return false;
+    }
+    std::stable_sort(g_run.begin(), g_run.end(),
+        [](Ev const& a, Ev const& b) { return a.frame < b.frame; });
+    g_end = g_click + 1 < g_presses.size()
+        ? g_macro[g_presses[g_click + 1]].frame + 30
+        : press.frame + 240;
     return true;
 }
 
-// ------------------------ Analysis ------------------------
-
-static size_t countPresses() {
-    return static_cast<size_t>(std::count_if(g_inputs.begin(), g_inputs.end(),
-        [](const auto& e) { return e.down; }));
+static void startRun(PlayLayer* pl) {
+    g_dead = g_done = false;
+    pl->resetLevel();
 }
-static size_t countReleases() { return g_inputs.size() - countPresses(); }
 
-struct InputInterval {
-    uint64_t frame = 0;
-    uint64_t gap = 0;
-    int button = 1;
-    bool player1 = true;
+// Decide que probar despues de cada intento
+static void nextRun(PlayLayer* pl, bool survived) {
+    if (g_side == 0) {
+        if (!survived) {
+            g_scan = false;
+            FLAlertLayer::create("Error", "La macro original muere. No se puede analizar.", "OK")->show();
+            return;
+        }
+        g_side = -1; g_offset = -1; g_window = 1;
+    } else if (survived) {
+        ++g_window;
+        if (std::abs(g_offset) < maxSide()) g_offset += g_side;
+        else if (g_side == -1) { g_side = 1; g_offset = 1; }
+        else g_side = 2; // click terminado
+    } else if (g_side == -1) {
+        g_side = 1; g_offset = 1;
+    } else g_side = 2;
+
+    while (true) {
+        if (g_side == 2) {
+            g_windows.push_back(g_window);
+            updateHUD(pl);
+            if (++g_click >= g_presses.size()) {
+                g_scan = false;
+                FLAlertLayer::create("Listo", "Analisis terminado. Pulsa VER.", "OK")->show();
+                return;
+            }
+            g_side = -1; g_offset = -1; g_window = 1;
+        }
+        if (prepareRun()) break;
+        if (g_side == -1) { g_side = 1; g_offset = 1; }
+        else g_side = 2;
+    }
+    startRun(pl);
+}
+
+// ---------------- Hooks ----------------
+
+class $modify(FPGameLayer, GJBaseGameLayer) {
+    void processCommands(float dt, bool halfTick, bool lastTick) {
+        GJBaseGameLayer::processCommands(dt, halfTick, lastTick);
+        if ((!g_scan && !g_watch) || !PlayLayer::get()) return;
+        auto frame = frameNow(this);
+        while (g_next < g_run.size() && g_run[g_next].frame <= frame) {
+            auto const in = g_run[g_next++];
+            this->handleButton(in.down, in.button, in.p1);
+            if (!g_watch || !in.down) continue;
+            // número de click = cuántos clicks hubo antes en la macro
+            size_t n = std::count_if(g_run.begin(), g_run.begin() + g_next - 1,
+                [](Ev const& e) { return e.down; });
+            if (n < g_windows.size()) {
+                auto player = in.p1 ? m_player1 : m_player2;
+                showWindow(PlayLayer::get(), player->getPosition(), g_windows[n]);
+            }
+        }
+    }
 };
 
-static std::vector<InputInterval> getIntervals() {
-    std::vector<RecordedInput> presses;
-    for (const auto& e : g_inputs) if (e.down) presses.push_back(e);
-    std::stable_sort(presses.begin(), presses.end(), [](const auto& a, const auto& b) {
-        return a.frame < b.frame;
-    });
-
-    // Track last press independently for each player/button stream.
-    std::map<std::pair<int, bool>, uint64_t> previous;
-    std::vector<InputInterval> result;
-    for (const auto& e : presses) {
-        auto key = std::make_pair(e.button, e.player1);
-        auto it = previous.find(key);
-        if (it != previous.end() && e.frame > it->second) {
-            result.push_back({e.frame, e.frame - it->second, e.button, e.player1});
+class $modify(FPPlayLayer, PlayLayer) {
+    void update(float dt) {
+        if (!g_scan) { PlayLayer::update(dt); return; }
+        int steps = g_fast ? 40 : 20; // acelera el análisis
+        for (int i = 0; i < steps && g_scan; ++i) {
+            PlayLayer::update(1.f / 60.f);
+            if (g_dead || g_done || frameNow(this) >= g_end)
+                nextRun(this, !g_dead);
         }
-        previous[key] = e.frame;
     }
-    std::stable_sort(result.begin(), result.end(), [](const auto& a, const auto& b) {
-        return a.frame < b.frame;
-    });
-    return result;
-}
-
-static TimingGrade classifyGap(uint64_t gap) {
-    if (gap == 1) return TimingGrade::PERFECT;
-    if (g_mode == AnalysisMode::FAST) {
-        if (gap <= 3) return TimingGrade::VERY_GOOD;
-        if (gap <= 6) return TimingGrade::GOOD;
-    } else if (g_mode == AnalysisMode::NORMAL) {
-        if (gap <= 2) return TimingGrade::VERY_GOOD;
-        if (gap <= 5) return TimingGrade::GOOD;
-    } else {
-        if (gap <= 2) return TimingGrade::VERY_GOOD;
-        if (gap <= 3) return TimingGrade::GOOD;
+    void resetLevel() {
+        PlayLayer::resetLevel();
+        g_next = 0;
+        if (m_objectLayer) clearMarks(this);
     }
-    return TimingGrade::DIFFICULT;
-}
-
-static const char* gradeName(TimingGrade g) {
-    switch (g) {
-        case TimingGrade::PERFECT: return "1-FRAME";
-        case TimingGrade::VERY_GOOD: return "VERY GOOD";
-        case TimingGrade::GOOD: return "GOOD";
-        case TimingGrade::DIFFICULT: return "DIFFICULT";
+    void destroyPlayer(PlayerObject* player, GameObject* object) {
+        if (g_scan && object != m_anticheatSpike) { g_dead = true; return; }
+        PlayLayer::destroyPlayer(player, object);
     }
-    return "UNKNOWN";
-}
-
-static std::string createAnalysisReport() {
-    auto intervals = getIntervals();
-    std::ostringstream out;
-    out << "FRAMEPERFECT ANALYSIS\n\nMODE: " << modeName() << "\n";
-    out << "TOTAL EVENTS: " << g_inputs.size() << "\nPRESSES: " << countPresses()
-        << "\nRELEASES: " << countReleases() << "\nINTERVALS: " << intervals.size() << "\n\n";
-    if (intervals.empty()) return out.str() + "Not enough matching input events.";
-
-    uint64_t minimum = std::numeric_limits<uint64_t>::max(), maximum = 0;
-    long double total = 0;
-    uint64_t oneFrame = 0, difficult = 0;
-    uint64_t histogram[21] = {};
-    for (const auto& e : intervals) {
-        minimum = std::min(minimum, e.gap);
-        maximum = std::max(maximum, e.gap);
-        total += e.gap;
-        if (e.gap == 1) ++oneFrame;
-        if (classifyGap(e.gap) == TimingGrade::DIFFICULT) ++difficult;
-        if (e.gap <= 20) ++histogram[e.gap];
+    void levelComplete() {
+        if (g_scan) { g_done = true; return; }
+        PlayLayer::levelComplete();
     }
-    out << "MINIMUM: " << minimum << " frames\nMAXIMUM: " << maximum << " frames\n";
-    out << std::fixed << std::setprecision(2) << "AVERAGE: "
-        << static_cast<double>(total / intervals.size()) << " frames\n\n";
-    out << "1-FRAME WINDOWS: " << oneFrame << "\nDIFFICULT WINDOWS: " << difficult << "\n\nFRAME DISTRIBUTION\n";
-    for (int i = 1; i <= 20; ++i) if (histogram[i]) out << i << "F: " << histogram[i] << "\n";
-    out << "\nNOTE: these are gaps between recorded presses. They do not measure physical CBF timing.";
-    return out.str();
-}
-
-static std::string createFrameInspector() {
-    auto intervals = getIntervals();
-    std::ostringstream out;
-    out << "FRAME INSPECTOR\n\nMODE: " << modeName() << "\n";
-    if (intervals.empty()) return out.str() + "No timing data available.";
-    size_t start = intervals.size() > 30 ? intervals.size() - 30 : 0;
-    for (size_t i = start; i < intervals.size(); ++i) {
-        const auto& e = intervals[i];
-        const char* marker = e.gap == 1 ? "[PERFECT]" :
-            (classifyGap(e.gap) == TimingGrade::VERY_GOOD ? "[GREEN]" :
-            (classifyGap(e.gap) == TimingGrade::GOOD ? "[YELLOW]" : "[RED]"));
-        out << marker << "  #" << (i + 1) << "  FRAME " << e.frame
-            << "  WINDOW " << e.gap << "F  " << gradeName(classifyGap(e.gap)) << "\n";
+    void onQuit() {
+        g_scan = g_watch = false;
+        PlayLayer::onQuit();
     }
-    out << "\nMarkers are textual in this build; no in-level overlay is drawn.";
-    return out.str();
-}
+};
 
-static std::string createDifficultClicks() {
-    auto intervals = getIntervals();
-    std::ostringstream out;
-    out << "DIFFICULT CLICKS\n\n";
-    size_t found = 0;
-    for (size_t i = 0; i < intervals.size(); ++i) {
-        const auto& e = intervals[i];
-        if (classifyGap(e.gap) != TimingGrade::DIFFICULT) continue;
-        out << "CLICK #" << (i + 1) << "\nFRAME: " << e.frame << "\nGAP: " << e.gap << " frames\n\n";
-        if (++found >= 20) break;
-    }
-    if (!found) out << "No difficult intervals found.";
-    return out.str();
-}
+// ---------------- Menu ----------------
 
-static std::string createShowcase() {
-    auto intervals = getIntervals();
-    std::ostringstream out;
-    out << "FRAMEPERFECT SHOWCASE\nMODE: " << modeName() << "\n\n";
-    if (intervals.empty()) return out.str() + "Record or import a replay first.";
-    size_t start = intervals.size() > 15 ? intervals.size() - 15 : 0;
-    for (size_t i = start; i < intervals.size(); ++i) {
-        const auto& e = intervals[i];
-        const char* symbol = e.gap == 1 ? "●" :
-            (classifyGap(e.gap) == TimingGrade::VERY_GOOD ? "🟢" :
-            (classifyGap(e.gap) == TimingGrade::GOOD ? "🟡" : "🔴"));
-        out << symbol << " CLICK " << (i + 1) << " | FRAME " << e.frame
-            << " | WINDOW " << e.gap << "F | " << gradeName(classifyGap(e.gap)) << "\n";
-    }
-    out << "\nEND OF SHOWCASE";
-    return out.str();
-}
-
-static std::string savedRecordingInfo() {
-    std::vector<RecordedInput> saved;
-    if (!loadCSV(savePath("recording.csv"), saved)) return "No valid saved CSV recording found.";
-    std::ostringstream out;
-    out << "SAVED RECORDING\n\nEVENTS: " << saved.size()
-        << "\nFIRST FRAME: " << saved.front().frame
-        << "\nLAST FRAME: " << saved.back().frame
-        << "\n\nFILE: recording.csv";
-    return out.str();
-}
-
-// ------------------------ Popup ------------------------
-
-class FramePerfectPopup : public Popup {
+class FPPopup : public Popup {
 protected:
-    CCLabelBMFont* m_modeLabel = nullptr;
-    CCLabelBMFont* m_statusLabel = nullptr;
+    CCLabelBMFont* m_info = nullptr;
+    CCMenu* m_menu = nullptr;
 
     bool init() {
-        if (!Popup::init(360.f, 340.f)) return false;
-        this->setTitle("FramePerfect Alpha");
-
-        auto title = CCLabelBMFont::create("FRAMEPERFECT ANALYZER", "bigFont.fnt");
-        title->setScale(0.43f);
-        title->setPosition({180.f, 294.f});
-        m_mainLayer->addChild(title);
-
-        m_modeLabel = CCLabelBMFont::create("MODE: NORMAL", "bigFont.fnt");
-        m_modeLabel->setScale(0.42f);
-        m_modeLabel->setPosition({180.f, 268.f});
-        m_mainLayer->addChild(m_modeLabel);
-
-        m_statusLabel = CCLabelBMFont::create("READY", "goldFont.fnt");
-        m_statusLabel->setScale(0.36f);
-        m_statusLabel->setPosition({180.f, 18.f});
-        m_mainLayer->addChild(m_statusLabel);
-
-        auto menu = CCMenu::create();
-        menu->setPosition({0.f, 0.f});
-        m_mainLayer->addChild(menu);
-
-        addButton(menu, "RECORD", 92.f, 220.f, menu_selector(FramePerfectPopup::onRecord), {181,47,56,255});
-        addButton(menu, "SAVE CSV", 92.f, 178.f, menu_selector(FramePerfectPopup::onSave), {38,138,84,255});
-        addButton(menu, "RECORDINGS", 92.f, 136.f, menu_selector(FramePerfectPopup::onRecordings), {39,119,199,255});
-        addButton(menu, "IMPORT GDR2", 92.f, 94.f, menu_selector(FramePerfectPopup::onImport), {110,80,180,255});
-        addButton(menu, "MODE", 92.f, 52.f, menu_selector(FramePerfectPopup::onMode), {120,60,181,255});
-
-        addButton(menu, "ANALYZE", 268.f, 220.f, menu_selector(FramePerfectPopup::onAnalyze), {192,91,36,255});
-        addButton(menu, "INSPECTOR", 268.f, 178.f, menu_selector(FramePerfectPopup::onInspector), {34,112,175,255});
-        addButton(menu, "DIFFICULT", 268.f, 136.f, menu_selector(FramePerfectPopup::onDifficult), {170,65,75,255});
-        addButton(menu, "SHOWCASE", 268.f, 94.f, menu_selector(FramePerfectPopup::onShowcase), {22,141,145,255});
+        if (!Popup::init(320.f, 240.f)) return false;
+        this->setTitle("FramePerfect");
+        m_info = CCLabelBMFont::create("Importa una macro", "goldFont.fnt");
+        m_info->setPosition({160.f, 185.f});
+        m_info->setScale(0.45f);
+        m_mainLayer->addChild(m_info);
+        m_menu = CCMenu::create();
+        m_menu->setPosition({0.f, 0.f});
+        m_mainLayer->addChild(m_menu);
+        add("IMPORTAR", 150.f, menu_selector(FPPopup::onImport));
+        add("ANALIZAR", 115.f, menu_selector(FPPopup::onAnalyze));
+        add("VER", 80.f, menu_selector(FPPopup::onWatch));
+        add(g_fast ? "FAST" : "NORMAL", 45.f, menu_selector(FPPopup::onMode));
         return true;
     }
-
-    void addButton(CCMenu* menu, const char* text, float x, float y,
-                   SEL_MenuHandler callback, ccColor4B color) {
-        auto bg = CCLayerColor::create(color, 142.f, 31.f);
-        auto label = CCLabelBMFont::create(text, "bigFont.fnt");
-        label->setScale(0.34f);
-        label->setPosition({71.f, 15.5f});
-        label->setColor({255,255,255});
-        bg->addChild(label);
-        auto item = CCMenuItemSpriteExtra::create(bg, this, callback);
-        item->setPosition({x, y});
-        menu->addChild(item);
+    void add(char const* text, float y, SEL_MenuHandler callback) {
+        auto item = CCMenuItemSpriteExtra::create(ButtonSprite::create(text), this, callback);
+        item->setPosition({160.f, y});
+        m_menu->addChild(item);
     }
-
-    void showStatus(const char* text) { if (m_statusLabel) m_statusLabel->setString(text); }
-    void showMessage(const std::string& message) {
-        FLAlertLayer::create("FramePerfect Alpha", message, "OK")->show();
+    void say(std::string const& text) { m_info->setString(text.c_str()); }
+    bool ready() {
+        if (!PlayLayer::get()) say("Entra a un nivel primero");
+        else if (g_presses.empty()) say("Importa una macro");
+        else return true;
+        return false;
     }
-
 public:
-    static FramePerfectPopup* create() {
-        auto ret = new FramePerfectPopup();
+    static FPPopup* create() {
+        auto ret = new FPPopup();
         if (ret->init()) { ret->autorelease(); return ret; }
         delete ret;
         return nullptr;
     }
-
-    void onRecord(CCObject*) {
-        if (g_recording) {
-            g_recording = false; g_recordRequested = false;
-            showStatus("RECORDING STOPPED"); return;
-        }
-        if (g_recordRequested) {
-            g_recordRequested = false; showStatus("RECORD CANCELLED"); return;
-        }
-        g_inputs.clear(); g_frame = 0; g_recordRequested = true;
-        showStatus("WAITING FOR LEVEL");
+    void onImport(CCObject*) { say(importNext()); }
+    void onMode(CCObject* sender) {
+        g_fast = !g_fast;
+        auto item = static_cast<CCMenuItemSpriteExtra*>(sender);
+        static_cast<ButtonSprite*>(item->getNormalImage())->setString(g_fast ? "FAST" : "NORMAL");
     }
-
-    void onSave(CCObject*) {
-        g_recordRequested = false; g_recording = false;
-        if (g_inputs.empty()) { showStatus("NO INPUTS"); showMessage("No recording data. Record or import a replay first."); return; }
-        if (saveRecording()) { showStatus("SAVED"); showMessage("Saved recording.csv in the FramePerfect save folder."); }
-        else { showStatus("SAVE FAILED"); showMessage("Could not save recording.csv."); }
+    void onAnalyze(CCObject*) {
+        if (!ready()) return;
+        g_windows.clear(); g_click = 0; g_side = 0;
+        g_watch = false; g_scan = true;
+        prepareRun();
+        startRun(PlayLayer::get());
+        say("Cierra, reanuda y no toques");
     }
-
-    void onRecordings(CCObject*) { showMessage(savedRecordingInfo()); showStatus("RECORDINGS"); }
-
-    void onImport(CCObject*) {
-        std::string details;
-        if (importGDR2FromSaveFolder(details)) {
-            showStatus("GDR2 IMPORTED");
-            showMessage(details + "\n\nYou can now analyze or save it as CSV.");
-        } else {
-            showStatus("IMPORT FAILED");
-            showMessage(details);
-        }
-    }
-
-    void onMode(CCObject*) {
-        changeMode();
-        std::string label = std::string("MODE: ") + modeName();
-        m_modeLabel->setString(label.c_str());
-        showStatus("MODE CHANGED");
-    }
-    void onAnalyze(CCObject*) { if (g_inputs.empty()) { showStatus("NO DATA"); return; } showMessage(createAnalysisReport()); showStatus("ANALYSIS COMPLETE"); }
-    void onInspector(CCObject*) { if (g_inputs.empty()) { showStatus("NO DATA"); return; } showMessage(createFrameInspector()); showStatus("INSPECTOR OPENED"); }
-    void onDifficult(CCObject*) { if (g_inputs.empty()) { showStatus("NO DATA"); return; } showMessage(createDifficultClicks()); showStatus("DIFFICULT CLICKS"); }
-    void onShowcase(CCObject*) { if (g_inputs.empty()) { showStatus("NO DATA"); return; } showMessage(createShowcase()); showStatus("SHOWCASE COMPLETE"); }
-};
-
-// ------------------------ Gameplay hooks ------------------------
-
-class $modify(MyPlayLayer, PlayLayer) {
-    void update(float dt) {
-        if (g_recordRequested) {
-            g_recordRequested = false;
-            g_recording = true;
-            g_frame = 0;
-        }
-        PlayLayer::update(dt);
-        if (g_recording) ++g_frame;
+    void onWatch(CCObject*) {
+        if (!ready()) return;
+        g_scan = false; g_watch = true; g_run = g_macro;
+        PlayLayer::get()->resetLevel();
+        updateHUD(PlayLayer::get());
+        say("Cierra y reanuda");
     }
 };
 
-class $modify(MyBaseGameLayer, GJBaseGameLayer) {
-    void handleButton(bool down, int button, bool isPlayer1) {
-        if (g_recording && PlayLayer::get()) {
-            g_inputs.push_back({g_frame, button, down, isPlayer1});
-        }
-        GJBaseGameLayer::handleButton(down, button, isPlayer1);
-    }
-};
-
-static void openFramePerfect() {
-    auto popup = FramePerfectPopup::create();
-    if (popup) popup->show();
+static CCMenuItemSpriteExtra* makeButton(CCObject* target, SEL_MenuHandler callback) {
+    CCSprite* sprite = CCSprite::create("fp_icon.png"_spr);
+    if (!sprite) sprite = CCSprite::createWithSpriteFrameName("GJ_likeBtn_001.png");
+    auto button = CCMenuItemSpriteExtra::create(sprite, target, callback);
+    button->setID("fp-button"_spr);
+    return button;
 }
 
-class $modify(MyMenuLayer, MenuLayer) {
+class $modify(FPMenuLayer, MenuLayer) {
     bool init() {
         if (!MenuLayer::init()) return false;
-        auto menu = this->getChildByID("bottom-menu");
-        if (menu && !menu->getChildByID("frameperfect-button")) {
-            auto sprite = CCSprite::createWithSpriteFrameName("GJ_likeBtn_001.png");
-            if (sprite) {
-                auto button = CCMenuItemSpriteExtra::create(sprite, this, menu_selector(MyMenuLayer::openFrameWindow));
-                button->setID("frameperfect-button");
-                menu->addChild(button);
-                menu->updateLayout();
-            }
+        if (auto menu = this->getChildByID("bottom-menu")) {
+            menu->addChild(makeButton(this, menu_selector(FPMenuLayer::onFP)));
+            menu->updateLayout();
         }
         return true;
     }
-    void openFrameWindow(CCObject*) { openFramePerfect(); }
+    void onFP(CCObject*) { if (auto p = FPPopup::create()) p->show(); }
 };
 
-class $modify(MyPauseLayer, PauseLayer) {
+class $modify(FPPauseLayer, PauseLayer) {
     void customSetup() {
         PauseLayer::customSetup();
-        auto menu = this->getChildByID("right-button-menu");
-        if (menu && menu->getChildByID("frameperfect-button")) return;
-        auto sprite = CCSprite::createWithSpriteFrameName("GJ_likeBtn_001.png");
-        if (!sprite) return;
-        auto button = CCMenuItemSpriteExtra::create(sprite, this, menu_selector(MyPauseLayer::openFrameWindow));
-        button->setID("frameperfect-button");
-        if (menu) {
-            menu->addChild(button);
+        if (auto menu = this->getChildByID("right-button-menu")) {
+            menu->addChild(makeButton(this, menu_selector(FPPauseLayer::onFP)));
             menu->updateLayout();
-        } else {
-            auto newMenu = CCMenu::create();
-            newMenu->addChild(button);
-            auto size = CCDirector::get()->getWinSize();
-            newMenu->setPosition({size.width - 40.f, 40.f});
-            this->addChild(newMenu);
         }
     }
-    void openFrameWindow(CCObject*) { openFramePerfect(); }
+    void onFP(CCObject*) { if (auto p = FPPopup::create()) p->show(); }
 };
-
-
