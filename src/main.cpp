@@ -2,11 +2,63 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/MenuLayer.hpp>
 #include <Geode/modify/PauseLayer.hpp>
+#include <Geode/modify/PlayLayer.hpp>
+#include <Geode/modify/GJBaseGameLayer.hpp>
+
+#include <fstream>
+#include <vector>
+#include <cstdint>
 
 using namespace geode::prelude;
 
 // =====================================
-// FRAMEPERFECT ALPHA
+// FRAMEPERFECT ALPHA - RECORD ENGINE
+// =====================================
+
+struct RecordedInput {
+    uint64_t frame;
+    int button;
+    bool down;
+    bool player1;
+};
+
+static std::vector<RecordedInput> g_inputs;
+
+static bool g_recordRequested = false;
+static bool g_recording = false;
+static uint64_t g_frame = 0;
+
+// =====================================
+// SAVE RECORDING
+// =====================================
+
+bool saveRecording() {
+    auto path = (
+        Mod::get()->getSaveDir() / "recording.csv"
+    ).string();
+
+    std::ofstream file(path);
+
+    if (!file.is_open())
+        return false;
+
+    file << "frame,button,action,player\n";
+
+    for (auto const& input : g_inputs) {
+        file
+            << input.frame << ","
+            << input.button << ","
+            << (input.down ? "DOWN" : "UP") << ","
+            << (input.player1 ? "1" : "2")
+            << "\n";
+    }
+
+    file.close();
+    return true;
+}
+
+// =====================================
+// FRAMEPERFECT POPUP
 // =====================================
 
 class FramePerfectPopup : public Popup {
@@ -29,15 +81,6 @@ protected:
         title->setPosition({170.f, 220.f});
         m_mainLayer->addChild(title);
 
-        auto subtitle = CCLabelBMFont::create(
-            "RECORD - ANALYZE - SHOWCASE",
-            "goldFont.fnt"
-        );
-
-        subtitle->setScale(0.35f);
-        subtitle->setPosition({170.f, 198.f});
-        m_mainLayer->addChild(subtitle);
-
         m_modeLabel = CCLabelBMFont::create(
             "MODE: NORMAL",
             "bigFont.fnt"
@@ -48,7 +91,7 @@ protected:
         m_mainLayer->addChild(m_modeLabel);
 
         m_statusLabel = CCLabelBMFont::create(
-            "WAITING FOR RECORDING",
+            "READY",
             "goldFont.fnt"
         );
 
@@ -61,48 +104,71 @@ protected:
         m_mainLayer->addChild(menu);
 
         addButton(menu, "RECORD", 90.f, 135.f,
-            menu_selector(FramePerfectPopup::onRecord));
+            menu_selector(FramePerfectPopup::onRecord),
+            {181, 47, 56, 255});
 
         addButton(menu, "SAVE", 250.f, 135.f,
-            menu_selector(FramePerfectPopup::onSave));
+            menu_selector(FramePerfectPopup::onSave),
+            {38, 138, 84, 255});
 
         addButton(menu, "RECORDINGS", 170.f, 108.f,
-            menu_selector(FramePerfectPopup::onRecordings));
+            menu_selector(FramePerfectPopup::onRecordings),
+            {39, 119, 199, 255});
 
         addButton(menu, "FAST", 75.f, 75.f,
-            menu_selector(FramePerfectPopup::onFast));
+            menu_selector(FramePerfectPopup::onFast),
+            {209, 138, 32, 255});
 
         addButton(menu, "NORMAL", 170.f, 75.f,
-            menu_selector(FramePerfectPopup::onNormal));
+            menu_selector(FramePerfectPopup::onNormal),
+            {40, 122, 192, 255});
 
         addButton(menu, "PERFECT", 265.f, 75.f,
-            menu_selector(FramePerfectPopup::onPerfect));
+            menu_selector(FramePerfectPopup::onPerfect),
+            {120, 60, 181, 255});
 
         addButton(menu, "ANALYZE", 95.f, 22.f,
-            menu_selector(FramePerfectPopup::onAnalyze));
+            menu_selector(FramePerfectPopup::onAnalyze),
+            {192, 91, 36, 255});
 
         addButton(menu, "START", 245.f, 22.f,
-            menu_selector(FramePerfectPopup::onStart));
+            menu_selector(FramePerfectPopup::onStart),
+            {22, 141, 145, 255});
 
         return true;
     }
+
+    // =================================
+    // COLORED BUTTON CREATOR
+    // =================================
 
     void addButton(
         CCMenu* menu,
         const char* text,
         float x,
         float y,
-        SEL_MenuHandler callback
+        SEL_MenuHandler callback,
+        ccColor4B color
     ) {
+        auto background = CCLayerColor::create(
+            color,
+            110.f,
+            28.f
+        );
+
         auto label = CCLabelBMFont::create(
             text,
             "bigFont.fnt"
         );
 
         label->setScale(0.42f);
+        label->setPosition({55.f, 14.f});
+        label->setColor({255, 255, 255});
 
-        auto button = CCMenuItemLabel::create(
-            label,
+        background->addChild(label);
+
+        auto button = CCMenuItemSpriteExtra::create(
+            background,
             this,
             callback
         );
@@ -116,10 +182,10 @@ protected:
             m_statusLabel->setString(message);
     }
 
-    void showPending(const char* feature) {
+    void showPending(const char* message) {
         FLAlertLayer::create(
             "FramePerfect Alpha",
-            feature,
+            message,
             "OK"
         )->show();
     }
@@ -137,25 +203,60 @@ public:
         return nullptr;
     }
 
+    // =================================
+    // RECORD
+    // =================================
+
     void onRecord(CCObject*) {
-        showStatus("RECORD ENGINE NOT CONNECTED");
-        showPending(
-            "RECORD: Practice recording is not implemented yet."
-        );
+        if (g_recording || g_recordRequested) {
+            showStatus("ALREADY RECORDING");
+            return;
+        }
+
+        g_inputs.clear();
+        g_frame = 0;
+        g_recordRequested = true;
+
+        showStatus("RECORD ARMED");
     }
 
+    // =================================
+    // SAVE
+    // =================================
+
     void onSave(CCObject*) {
-        showStatus("SAVE ENGINE NOT CONNECTED");
-        showPending(
-            "SAVE: Recording storage is not implemented yet."
-        );
+        g_recordRequested = false;
+        g_recording = false;
+
+        if (saveRecording()) {
+            showStatus("RECORDING SAVED");
+
+            showPending(
+                "Recording saved as recording.csv in the mod save folder."
+            );
+        }
+        else {
+            showStatus("SAVE FAILED");
+
+            showPending(
+                "Could not save the recording."
+            );
+        }
     }
+
+    // =================================
+    // RECORDINGS
+    // =================================
 
     void onRecordings(CCObject*) {
         showPending(
-            "RECORDINGS: Saved recordings will appear here."
+            "Saved recordings will appear here in a future update."
         );
     }
+
+    // =================================
+    // ANALYSIS MODES
+    // =================================
 
     void onFast(CCObject*) {
         m_modeLabel->setString("MODE: FAST");
@@ -172,23 +273,79 @@ public:
         showStatus("PERFECT SELECTED");
     }
 
+    // =================================
+    // ANALYZE
+    // =================================
+
     void onAnalyze(CCObject*) {
-        showStatus("ANALYZER NOT CONNECTED");
         showPending(
-            "ANALYZE: The real Frame Window analyzer is still being developed."
+            "The real Frame Window analyzer is still being developed."
         );
     }
 
+    // =================================
+    // START
+    // =================================
+
     void onStart(CCObject*) {
-        showStatus("SHOWCASE NOT CONNECTED");
         showPending(
-            "START: The Frame Window showcase is still being developed."
+            "The Frame Window showcase is still being developed."
         );
     }
 };
 
 // =====================================
-// OPEN FRAMEPERFECT
+// PLAYLAYER - FRAME COUNTER
+// =====================================
+
+class $modify(MyPlayLayer, PlayLayer) {
+    void update(float dt) {
+        PlayLayer::update(dt);
+
+        if (g_recordRequested) {
+            g_recordRequested = false;
+            g_recording = true;
+            g_frame = 0;
+        }
+
+        if (g_recording) {
+            ++g_frame;
+        }
+    }
+};
+
+// =====================================
+// INPUT CAPTURE
+// =====================================
+
+class $modify(MyBaseGameLayer, GJBaseGameLayer) {
+    void handleButton(
+        bool down,
+        int button,
+        bool isPlayer1
+    ) {
+        if (
+            g_recording &&
+            PlayLayer::get() == this
+        ) {
+            g_inputs.push_back({
+                g_frame,
+                button,
+                down,
+                isPlayer1
+            });
+        }
+
+        GJBaseGameLayer::handleButton(
+            down,
+            button,
+            isPlayer1
+        );
+    }
+};
+
+// =====================================
+// OPEN WINDOW
 // =====================================
 
 void openFramePerfect() {
@@ -280,4 +437,5 @@ class $modify(MyPauseLayer, PauseLayer) {
         openFramePerfect();
     }
 };
+
 
