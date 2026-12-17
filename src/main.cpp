@@ -26,6 +26,11 @@ static std::vector<Ev> g_run;         // macro que se está reproduciendo
 static std::vector<size_t> g_presses; // índices de los clicks en g_macro
 static std::vector<int> g_windows;    // ventana de cada click
 static size_t g_next = 0, g_click = 0;
+static bool g_injecting = false, g_cancel = false;
+static int g_stall = 0;
+static size_t g_shown = 0; // clicks ya mostrados en Ver
+static std::chrono::steady_clock::time_point g_scanStart;
+static int64_t g_lastFrame = -1;
 static std::string g_name = "Sin macro";
 static bool g_hud = true, g_sound = true, g_circles = true;
 struct RowInfo { int min, max; ccColor3B color; char const* name; };
@@ -34,8 +39,8 @@ static const RowInfo ROWS[] = {
     {4,4,{255,255,255},"4"}, {5,6,{110,255,130},"5-6"},
     {7,8,{110,200,255},"7-8"}, {9,99,{150,130,255},"9+"}
 };
-static int countRow(RowInfo const& row) {
-    return std::count_if(g_windows.begin(), g_windows.end(),
+static int countRow(RowInfo const& row, size_t limit = SIZE_MAX) {
+    return std::count_if(g_windows.begin(), g_windows.begin() + std::min(limit, g_windows.size()),
         [&](int w) { return w >= row.min && w <= row.max; });
 }
 static bool g_fast = true, g_watch = false, g_scan = false;
@@ -70,6 +75,32 @@ static std::string fileName(std::filesystem::path const& path) {
     return std::string(asp::fs::Path::fromStdPath(path.filename()).string());
 }
 
+// cada macro tiene su archivo de resultados, segun su contenido
+static std::filesystem::path resultsPath() {
+    uint64_t hash = 1469598103934665603ull;
+    for (auto const& e : g_macro)
+        hash = (hash ^ uint64_t(e.frame * 8 + e.button * 2 + e.down + (e.p1 ? 0 : 1000000007))) * 1099511628211ull;
+    auto dir = Mod::get()->getSaveDir().toStdPath();
+    if (!dir.isOk()) return {};
+    return dir.unwrap() / fmt::format("{:016x}.fpw", hash);
+}
+static void saveResults() {
+    std::ofstream file(resultsPath(), std::ios::trunc);
+    for (int w : g_windows) file << w << '\n';
+}
+static bool loadResults() {
+    std::ifstream file(resultsPath());
+    std::vector<int> loaded;
+    for (int w; file >> w;) loaded.push_back(w);
+    if (loaded.empty() || loaded.size() != g_presses.size()) return false;
+    g_windows = std::move(loaded);
+    return true;
+}
+
+static void clearMarks(PlayLayer* pl);
+static void hideHUD(PlayLayer* pl);
+static void updateHUD(PlayLayer* pl);
+
 static std::string importFile(std::filesystem::path const& path) {
     std::ifstream file(path, std::ios::binary);
     std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(file)), {});
@@ -90,7 +121,14 @@ static std::string importFile(std::filesystem::path const& path) {
     for (size_t i = 0; i < g_macro.size(); ++i)
         if (g_macro[i].down) g_presses.push_back(i);
 
-    return fmt::format("{}\nClicks: {}", fileName(path), g_presses.size());
+    bool saved = loadResults();
+    if (auto pl = PlayLayer::get()) {
+        clearMarks(pl);
+        hideHUD(pl);
+        if (saved) updateHUD(pl);
+    }
+    return fmt::format("{}\nClicks: {}{}", fileName(path), g_presses.size(),
+        saved ? "\nYa estaba analizada: resultados cargados." : "");
 }
 
 // ---------------- Visual ----------------
@@ -114,9 +152,14 @@ static void updateHUD(PlayLayer* pl) {
             label->setColor(ROWS[i].color);
             pl->addChild(label, 1000);
         }
-        label->setString(fmt::format("{}: {}", ROWS[i].name, countRow(ROWS[i])).c_str());
+        label->setString(fmt::format("{}: {}", ROWS[i].name, countRow(ROWS[i], g_watch ? g_shown : SIZE_MAX)).c_str());
         label->setVisible(g_hud);
     }
+}
+
+static void hideHUD(PlayLayer* pl) {
+    for (int i = 0; i < 7; ++i)
+        if (auto n = pl->getChildByID(fmt::format("fp-row-{}", i))) n->removeFromParent();
 }
 
 static void showWindow(PlayLayer* pl, CCPoint pos, int window) {
@@ -144,23 +187,22 @@ static void hideProgress(PlayLayer* pl) {
 static void showProgress(PlayLayer* pl) {
     auto size = CCDirector::get()->getWinSize();
     hideProgress(pl);
-    auto layer = CCLayerColor::create({10, 20, 45, 230}, size.width, size.height);
-    layer->setID("fp-progress");
-    float done = g_presses.empty() ? 0.f : float(g_click) / g_presses.size();
-    auto add = [&](std::string const& text, float y, float scale) {
+    auto node = CCNode::create();
+    node->setID("fp-progress");
+    auto add = [&](std::string const& text, float x, float y, float scale) {
         auto label = CCLabelBMFont::create(text.c_str(), "bigFont.fnt");
         label->setScale(scale);
-        label->setPosition({size.width / 2, size.height / 2 + y});
-        layer->addChild(label);
+        label->setPosition({x, y});
+        node->addChild(label);
     };
-    add("Analizando", 45.f, 0.8f);
-    add(fmt::format("{}%", int(done * 100)), -15.f, 0.6f);
-    add(fmt::format("Click {} de {}", std::min(g_click + 1, g_presses.size()), g_presses.size()), -40.f, 0.4f);
-    add("Pausa > cubo > DETENER para cancelar", -70.f, 0.3f);
-    auto bar = CCLayerColor::create({80, 220, 180, 255}, 240.f * done, 10.f);
-    bar->setPosition({size.width / 2 - 120.f, size.height / 2 + 10.f});
-    layer->addChild(bar);
-    pl->addChild(layer, 999);
+    float spent = std::chrono::duration<float>(std::chrono::steady_clock::now() - g_scanStart).count();
+    auto eta = g_click == 0 ? std::string("?")
+        : fmt::format("{}s", int(spent / g_click * (g_presses.size() - g_click)));
+    add(fmt::format("Contando.. {}/{}", g_click, g_presses.size()), size.width / 2, 50.f, 0.45f);
+    add(fmt::format("ETA ~{}", eta), size.width / 2, 33.f, 0.45f);
+    add(fmt::format("click {} | prueba {} | frame {} | toca para cancelar",
+        g_click + 1, g_side == 0 ? 0 : g_offset, frameNow(pl)), size.width / 2, 12.f, 0.25f);
+    pl->addChild(node, 999);
 }
 
 // Termina: quita la pantalla, reinicia y pausa para que no se trabe
@@ -210,8 +252,12 @@ static bool prepareRun() {
     return true;
 }
 
+static int g_ticks = 0;
 static void startRun(PlayLayer* pl) {
-    g_dead = g_done = false;
+    g_ticks = 0;
+    g_dead = g_done = g_cancel = false;
+    g_stall = 0;
+    g_lastFrame = -1;
     pl->resetLevel();
 }
 
@@ -238,7 +284,8 @@ static void nextRun(PlayLayer* pl, bool survived) {
             updateHUD(pl);
             showProgress(pl);
             if (++g_click >= g_presses.size()) {
-                finishScan(pl, "Listo", "Analisis terminado. Pulsa VER.");
+                saveResults();
+                finishScan(pl, "Listo", "Analisis terminado y guardado. Pulsa Ver.");
                 return;
             }
             g_side = -1; g_offset = -1; g_window = 1;
@@ -253,18 +300,30 @@ static void nextRun(PlayLayer* pl, bool survived) {
 // ---------------- Hooks ----------------
 
 class $modify(FPGameLayer, GJBaseGameLayer) {
+    void handleButton(bool down, int button, bool isPlayer1) {
+        // durante el analisis, un toque tuyo cancela
+        if (g_scan && !g_injecting) {
+            if (down) g_cancel = true;
+            return;
+        }
+        GJBaseGameLayer::handleButton(down, button, isPlayer1);
+    }
     void processCommands(float dt, bool halfTick, bool lastTick) {
         GJBaseGameLayer::processCommands(dt, halfTick, lastTick);
         if ((!g_scan && !g_watch) || !PlayLayer::get()) return;
         auto frame = frameNow(this);
         while (g_next < g_run.size() && g_run[g_next].frame <= frame) {
             auto const in = g_run[g_next++];
+            g_injecting = true;
             this->handleButton(in.down, in.button, in.p1);
+            g_injecting = false;
             if (!g_watch || !in.down) continue;
             // número de click = cuántos clicks hubo antes en la macro
             size_t n = std::count_if(g_run.begin(), g_run.begin() + g_next - 1,
                 [](Ev const& e) { return e.down; });
             if (n < g_windows.size()) {
+                g_shown = n + 1;
+                updateHUD(PlayLayer::get());
                 auto player = in.p1 ? m_player1 : m_player2;
                 showWindow(PlayLayer::get(), player->getPosition(), g_windows[n]);
             }
@@ -280,14 +339,28 @@ class $modify(FPPlayLayer, PlayLayer) {
         auto budget = std::chrono::milliseconds(g_fast ? 30 : 20);
         do {
             PlayLayer::update(1.f / 60.f);
-            if (g_dead || g_done || frameNow(this) >= g_end)
+            if (g_cancel) {
+                finishScan(this, "Cancelado", "Analisis detenido.");
+                return;
+            }
+            auto frame = frameNow(this);
+            g_stall = frame > g_lastFrame ? 0 : g_stall + 1;
+            g_lastFrame = frame;
+            if (m_player1 && m_player1->m_isDead) g_dead = true;
+            // al final del nivel el reloj se detiene: eso tambien cuenta
+            if (this->getCurrentPercent() >= 99.f || g_stall > 120 || ++g_ticks > g_end / 4 + 1200)
+                g_done = true;
+            if (g_dead || g_done || frame >= g_end)
                 nextRun(this, !g_dead);
         } while (g_scan && std::chrono::steady_clock::now() - start < budget);
+        if (g_scan) showProgress(this);
     }
     void resetLevel() {
         PlayLayer::resetLevel();
         g_next = 0;
+        g_shown = 0;
         if (m_objectLayer) clearMarks(this);
+        if (g_watch) updateHUD(this);
     }
     void destroyPlayer(PlayerObject* player, GameObject* object) {
         if (g_scan && object != m_anticheatSpike) { g_dead = true; return; }
@@ -456,7 +529,7 @@ protected:
             }
             button(g_scan ? "DETENER" : "ANALIZAR", 287.f, 150.f,
                 menu_selector(FPPopup::onAnalyze), 1.f);
-            button("Ver", 287.f, 100.f, menu_selector(FPPopup::onWatch));
+            button(g_watch ? "Salir de Ver" : "Ver", 287.f, 100.f, menu_selector(FPPopup::onWatch));
             text("Modo", 215.f, 45.f, 0.4f);
             button(g_fast ? "Fast" : "Normal", 330.f, 45.f, menu_selector(FPPopup::onMode));
         } else if (m_tab == 1) {
@@ -525,6 +598,8 @@ public:
             return;
         }
         g_windows.clear(); g_click = 0; g_side = 0;
+        g_scanStart = std::chrono::steady_clock::now();
+        clearMarks(pl);
         g_watch = false; g_scan = true;
         prepareRun();
         startRun(pl);
@@ -534,11 +609,24 @@ public:
     }
     void onWatch(CCObject*) {
         if (!ready()) return;
+        auto pl = PlayLayer::get();
+        if (g_watch) {
+            g_watch = false;
+            clearMarks(pl);
+            hideHUD(pl);
+            pl->resetLevel();
+            refresh();
+            return;
+        }
+        if (g_windows.size() != g_presses.size()) {
+            FLAlertLayer::create("FramePerfect", "Primero termina de analizar esta macro.", "OK")->show();
+            return;
+        }
         g_scan = false; g_watch = true; g_run = g_macro;
-        hideProgress(PlayLayer::get());
-        PlayLayer::get()->resetLevel();
-        updateHUD(PlayLayer::get());
+        hideProgress(pl);
+        pl->resetLevel();
         FLAlertLayer::create("FramePerfect", "Cierra y reanuda.", "OK")->show();
+        refresh();
     }
 };
 
