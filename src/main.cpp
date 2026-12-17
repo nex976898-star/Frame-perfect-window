@@ -10,6 +10,7 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 
 using namespace geode::prelude;
@@ -25,6 +26,18 @@ static std::vector<Ev> g_run;         // macro que se está reproduciendo
 static std::vector<size_t> g_presses; // índices de los clicks en g_macro
 static std::vector<int> g_windows;    // ventana de cada click
 static size_t g_next = 0, g_click = 0;
+static std::string g_name = "Sin macro";
+static bool g_hud = true, g_sound = true, g_circles = true;
+struct RowInfo { int min, max; ccColor3B color; char const* name; };
+static const RowInfo ROWS[] = {
+    {1,1,{255,70,70},"1"}, {2,2,{255,160,60},"2"}, {3,3,{255,240,90},"3"},
+    {4,4,{255,255,255},"4"}, {5,6,{110,255,130},"5-6"},
+    {7,8,{110,200,255},"7-8"}, {9,99,{150,130,255},"9+"}
+};
+static int countRow(RowInfo const& row) {
+    return std::count_if(g_windows.begin(), g_windows.end(),
+        [&](int w) { return w >= row.min && w <= row.max; });
+}
 static bool g_fast = true, g_watch = false, g_scan = false;
 static bool g_dead = false, g_done = false;
 static int g_side = 0, g_offset = 0, g_window = 1; // side: 0 base, -1 antes, 1 después
@@ -67,6 +80,7 @@ static std::string importFile(std::filesystem::path const& path) {
 
     g_macro.clear(); g_presses.clear(); g_windows.clear();
     g_scan = g_watch = false;
+    g_name = fileName(path);
     for (auto const& in : replay.inputs) {
         int64_t f = std::llround(in.frame * 240.0 / replay.framerate);
         g_macro.push_back({f, static_cast<int>(in.button), in.down, !in.player2});
@@ -87,20 +101,8 @@ static void clearMarks(PlayLayer* pl) {
 }
 
 static void updateHUD(PlayLayer* pl) {
-    struct Row { int min, max; ccColor3B color; };
-    static const Row rows[] = {
-        {1,1,{255,70,70}}, {2,2,{255,160,60}}, {3,3,{255,240,90}},
-        {4,4,{255,255,255}}, {5,6,{110,255,130}},
-        {7,8,{110,200,255}}, {9,99,{150,130,255}}
-    };
     float top = CCDirector::get()->getWinSize().height - 10.f;
     for (int i = 0; i < 7; ++i) {
-        auto const& r = rows[i];
-        int count = std::count_if(g_windows.begin(), g_windows.end(),
-            [&](int w) { return w >= r.min && w <= r.max; });
-        auto text = r.max == 99 ? fmt::format("{}+: {}", r.min, count)
-            : r.min == r.max ? fmt::format("{}: {}", r.min, count)
-            : fmt::format("{}-{}: {}", r.min, r.max, count);
         auto id = fmt::format("fp-row-{}", i);
         auto label = static_cast<CCLabelBMFont*>(pl->getChildByID(id));
         if (!label) {
@@ -109,10 +111,11 @@ static void updateHUD(PlayLayer* pl) {
             label->setScale(0.3f);
             label->setAnchorPoint({0.f, 1.f});
             label->setPosition({5.f, top - i * 12.f});
-            label->setColor(r.color);
+            label->setColor(ROWS[i].color);
             pl->addChild(label, 1000);
         }
-        label->setString(text.c_str());
+        label->setString(fmt::format("{}: {}", ROWS[i].name, countRow(ROWS[i])).c_str());
+        label->setVisible(g_hud);
     }
 }
 
@@ -128,8 +131,9 @@ static void showWindow(PlayLayer* pl, CCPoint pos, int window) {
     auto label = CCLabelBMFont::create(std::to_string(window).c_str(), "bigFont.fnt");
     label->setScale(0.4f);
     mark->addChild(label);
+    mark->setVisible(g_circles);
     pl->m_objectLayer->addChild(mark, 1000);
-    FMODAudioEngine::sharedEngine()->playEffect(
+    if (g_sound) FMODAudioEngine::sharedEngine()->playEffect(
         "playSound_01.ogg", 0.8f + std::min(window, 12) * 0.08f, 0.f, 0.7f);
 }
 
@@ -307,6 +311,7 @@ protected:
     std::vector<std::filesystem::path> m_files;
     CCNode* m_list = nullptr;
     size_t m_page = 0;
+    std::function<void()> m_after;
 
     bool init() {
         if (!Popup::init(380.f, 260.f)) return false;
@@ -364,8 +369,9 @@ protected:
             {110.f, 25.f}, 0.3f);
     }
 public:
-    static FPListPopup* create() {
+    static FPListPopup* create(std::function<void()> after) {
         auto ret = new FPListPopup();
+        ret->m_after = std::move(after);
         if (ret->init()) { ret->autorelease(); return ret; }
         delete ret;
         return nullptr;
@@ -376,42 +382,108 @@ public:
         size_t i = static_cast<CCNode*>(sender)->getTag();
         if (i >= m_files.size()) return;
         auto result = importFile(m_files[i]);
+        if (m_after) m_after();
         FLAlertLayer::create("Macro", result, "OK")->show();
     }
 };
 
 class FPPopup : public Popup {
 protected:
-    CCLabelBMFont* m_info = nullptr;
+    CCNode* m_body = nullptr;
     CCMenu* m_menu = nullptr;
+    int m_tab = 0;
 
     bool init() {
-        if (!Popup::init(320.f, 240.f)) return false;
+        if (!Popup::init(420.f, 280.f)) return false;
         this->setTitle("FramePerfect");
-        m_info = CCLabelBMFont::create("Importa una macro", "goldFont.fnt");
-        m_info->setPosition({160.f, 185.f});
-        m_info->setScale(0.45f);
-        m_mainLayer->addChild(m_info);
-        m_menu = CCMenu::create();
-        m_menu->setPosition({0.f, 0.f});
-        m_mainLayer->addChild(m_menu);
-        add("IMPORTAR", 150.f, menu_selector(FPPopup::onImport));
-        add(g_scan ? "DETENER" : "ANALIZAR", 115.f, menu_selector(FPPopup::onAnalyze));
-        add("VER", 80.f, menu_selector(FPPopup::onWatch));
-        add(g_fast ? "FAST" : "NORMAL", 45.f, menu_selector(FPPopup::onMode));
+        m_body = CCNode::create();
+        m_mainLayer->addChild(m_body);
+        rebuild();
         return true;
     }
-    void add(char const* text, float y, SEL_MenuHandler callback) {
-        auto item = CCMenuItemSpriteExtra::create(ButtonSprite::create(text), this, callback);
-        item->setPosition({160.f, y});
-        m_menu->addChild(item);
+    void panel(float x, float y, float w, float h) {
+        auto box = CCLayerColor::create({20, 15, 45, 150}, w, h);
+        box->setPosition({x, y});
+        m_body->addChild(box);
     }
-    void say(std::string const& text) { m_info->setString(text.c_str()); }
+    void text(std::string const& value, float x, float y, float scale,
+              ccColor3B color = {255, 255, 255}, float width = 200.f) {
+        auto label = CCLabelBMFont::create(value.c_str(), "bigFont.fnt");
+        label->setPosition({x, y});
+        label->setColor(color);
+        label->limitLabelWidth(width, scale, 0.1f);
+        m_body->addChild(label);
+    }
+    CCMenuItemSpriteExtra* button(std::string const& value, float x, float y,
+                                  SEL_MenuHandler callback, float scale = 0.7f) {
+        auto sprite = ButtonSprite::create(value.c_str());
+        sprite->setScale(scale);
+        auto item = CCMenuItemSpriteExtra::create(sprite, this, callback);
+        item->setPosition({x, y});
+        m_menu->addChild(item);
+        return item;
+    }
+    // se redibuja en el siguiente cuadro para no borrar el boton que se esta tocando
+    void refresh() {
+        queueInMainThread([self = Ref<FPPopup>(this)] { self->rebuild(); });
+    }
+    void rebuild() {
+        m_body->removeAllChildren();
+        m_menu = CCMenu::create();
+        m_menu->setPosition({0.f, 0.f});
+        m_body->addChild(m_menu, 1);
+
+        char const* tabs[] = {"Contador", "Macro", "HUD", "Ajustes"};
+        for (int i = 0; i < 4; ++i) {
+            auto item = button(tabs[i], 60.f + i * 100.f, 230.f,
+                menu_selector(FPPopup::onTab), 0.55f);
+            item->setTag(i);
+            if (i == m_tab) panel(25.f + i * 100.f, 213.f, 70.f, 3.f);
+        }
+
+        bool done = !g_presses.empty() && g_windows.size() == g_presses.size();
+        panel(15.f, 182.f, 390.f, 26.f);
+        text(g_name, 100.f, 195.f, 0.4f, {255, 255, 255}, 160.f);
+        text(fmt::format("{} clicks | 240 TPS", g_presses.size()), 250.f, 195.f, 0.3f);
+        text(done ? "Analizado" : "Sin analizar", 355.f, 195.f, 0.3f, {180, 180, 200}, 90.f);
+
+        if (m_tab == 0) {
+            panel(15.f, 15.f, 145.f, 160.f);
+            for (int i = 0; i < 7; ++i) {
+                float y = 163.f - i * 22.f;
+                text(ROWS[i].name, 45.f, y, 0.4f, ROWS[i].color);
+                text(done ? std::to_string(countRow(ROWS[i])) : "-", 135.f, y, 0.4f);
+            }
+            button(g_scan ? "DETENER" : "ANALIZAR", 287.f, 150.f,
+                menu_selector(FPPopup::onAnalyze), 1.f);
+            button("Ver", 287.f, 100.f, menu_selector(FPPopup::onWatch));
+            text("Modo", 215.f, 45.f, 0.4f);
+            button(g_fast ? "Fast" : "Normal", 330.f, 45.f, menu_selector(FPPopup::onMode));
+        } else if (m_tab == 1) {
+            button("Importar", 210.f, 120.f, menu_selector(FPPopup::onImport), 1.f);
+            text("Graba con Eclipse y luego importa el .gdr2", 210.f, 60.f, 0.35f,
+                {200, 200, 220}, 360.f);
+        } else if (m_tab == 2) {
+            toggle("Filas del contador", g_hud, 0, 145.f);
+            toggle("Circulos", g_circles, 1, 100.f);
+            toggle("Sonidos", g_sound, 2, 55.f);
+        } else {
+            text("Modo de analisis", 140.f, 130.f, 0.45f);
+            button(g_fast ? "Fast" : "Normal", 330.f, 130.f, menu_selector(FPPopup::onMode));
+            text("Borrar resultados", 140.f, 75.f, 0.45f);
+            button("Reset", 330.f, 75.f, menu_selector(FPPopup::onReset));
+        }
+    }
+    void toggle(char const* name, bool on, int tag, float y) {
+        panel(40.f, y - 18.f, 340.f, 36.f);
+        text(name, 150.f, y, 0.45f);
+        button(on ? "SI" : "NO", 330.f, y, menu_selector(FPPopup::onToggle))->setTag(tag);
+    }
     bool ready() {
-        if (!PlayLayer::get()) say("Entra a un nivel primero");
-        else if (g_presses.empty()) say("Importa una macro");
-        else return true;
-        return false;
+        char const* why = !PlayLayer::get() ? "Entra a un nivel primero"
+            : g_presses.empty() ? "Importa una macro primero" : nullptr;
+        if (why) FLAlertLayer::create("FramePerfect", why, "OK")->show();
+        return !why;
     }
 public:
     static FPPopup* create() {
@@ -420,36 +492,53 @@ public:
         delete ret;
         return nullptr;
     }
-    void onImport(CCObject*) {
-        if (auto p = FPListPopup::create()) p->show();
+    void onTab(CCObject* sender) {
+        m_tab = static_cast<CCNode*>(sender)->getTag();
+        refresh();
     }
-    void onMode(CCObject* sender) {
-        g_fast = !g_fast;
-        auto item = static_cast<CCMenuItemSpriteExtra*>(sender);
-        static_cast<ButtonSprite*>(item->getNormalImage())->setString(g_fast ? "FAST" : "NORMAL");
+    void onToggle(CCObject* sender) {
+        int tag = static_cast<CCNode*>(sender)->getTag();
+        bool& value = tag == 0 ? g_hud : tag == 1 ? g_circles : g_sound;
+        value = !value;
+        if (auto pl = PlayLayer::get()) updateHUD(pl);
+        refresh();
+    }
+    void onImport(CCObject*) {
+        auto list = FPListPopup::create([self = Ref<FPPopup>(this)] { self->refresh(); });
+        if (list) list->show();
+    }
+    void onMode(CCObject*) { g_fast = !g_fast; refresh(); }
+    void onReset(CCObject*) {
+        if (g_scan) return;
+        g_windows.clear();
+        if (auto pl = PlayLayer::get()) updateHUD(pl);
+        refresh();
     }
     void onAnalyze(CCObject*) {
         if (!ready()) return;
+        auto pl = PlayLayer::get();
         if (g_scan) {
             g_scan = false;
-            hideProgress(PlayLayer::get());
-            PlayLayer::get()->resetLevel();
-            say("Analisis detenido");
+            hideProgress(pl);
+            pl->resetLevel();
+            refresh();
             return;
         }
         g_windows.clear(); g_click = 0; g_side = 0;
         g_watch = false; g_scan = true;
         prepareRun();
-        startRun(PlayLayer::get());
-        showProgress(PlayLayer::get());
-        say("Cierra, reanuda y no toques");
+        startRun(pl);
+        showProgress(pl);
+        FLAlertLayer::create("FramePerfect", "Cierra, reanuda y no toques la pantalla.", "OK")->show();
+        refresh();
     }
     void onWatch(CCObject*) {
         if (!ready()) return;
         g_scan = false; g_watch = true; g_run = g_macro;
+        hideProgress(PlayLayer::get());
         PlayLayer::get()->resetLevel();
         updateHUD(PlayLayer::get());
-        say("Cierra y reanuda");
+        FLAlertLayer::create("FramePerfect", "Cierra y reanuda.", "OK")->show();
     }
 };
 
@@ -495,3 +584,4 @@ class $modify(FPPauseLayer, PauseLayer) {
     }
     void onFP(CCObject*) { if (auto p = FPPopup::create()) p->show(); }
 };
+
