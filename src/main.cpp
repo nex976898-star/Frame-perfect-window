@@ -329,10 +329,19 @@ public:
     }
 };
 
+// Cambia estos 3 valores por los del cubo que quieras
+static constexpr int ICON_ID = 1;
+static const ccColor3B ICON_COLOR1 = {255, 255, 255};
+static const ccColor3B ICON_COLOR2 = {0, 0, 0};
+
 static CCMenuItemSpriteExtra* makeButton(CCObject* target, SEL_MenuHandler callback) {
-    CCSprite* sprite = CCSprite::create("fp_icon.png"_spr);
-    if (!sprite) sprite = CCSprite::createWithSpriteFrameName("GJ_likeBtn_001.png");
-    auto button = CCMenuItemSpriteExtra::create(sprite, target, callback);
+    auto box = CCNode::create();
+    box->setContentSize({40.f, 40.f});
+    auto cube = SimplePlayer::create(ICON_ID);
+    cube->setColors(ICON_COLOR1, ICON_COLOR2);
+    cube->setPosition({20.f, 20.f});
+    box->addChild(cube);
+    auto button = CCMenuItemSpriteExtra::create(box, target, callback);
     button->setID("fp-button"_spr);
     return button;
 }
@@ -352,12 +361,16 @@ class $modify(FPMenuLayer, MenuLayer) {
 class $modify(FPPauseLayer, PauseLayer) {
     void customSetup() {
         PauseLayer::customSetup();
-        if (auto menu = this->getChildByID("right-button-menu")) {
-            menu->addChild(makeButton(this, menu_selector(FPPauseLayer::onFP)));
-            menu->updateLayout();
-        }
+        // menu propio, no depende del diseño de otros mods
+        auto button = makeButton(this, menu_selector(FPPauseLayer::onFP));
+        auto menu = CCMenu::create();
+        menu->setID("fp-menu"_spr);
+        menu->setPosition({45.f, 30.f});
+        menu->addChild(button);
+        this->addChild(menu, 100);
     }
     void onFP(CCObject*) { if (auto p = FPPopup::create()) p->show(); }
 };
+
 
 
