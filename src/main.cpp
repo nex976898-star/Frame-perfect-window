@@ -42,8 +42,10 @@ static std::vector<std::filesystem::path> findMacros() {
         Mod::get()->getSaveDir(),
         dirs::getModsSaveDir() / "eclipse.eclipse-menu" / "replays"
     }) {
+        auto converted = dir.toStdPath();
+        if (!converted.isOk()) continue;
         std::error_code ec;
-        for (std::filesystem::directory_iterator it(dir.toStdPath(), ec), end; !ec && it != end; it.increment(ec))
+        for (std::filesystem::directory_iterator it(converted.unwrap(), ec), end; !ec && it != end; it.increment(ec))
             if (it->path().extension() == ".gdr2") out.push_back(it->path());
     }
     std::sort(out.begin(), out.end());
@@ -357,4 +359,5 @@ class $modify(FPPauseLayer, PauseLayer) {
     }
     void onFP(CCObject*) { if (auto p = FPPopup::create()) p->show(); }
 };
+
 
