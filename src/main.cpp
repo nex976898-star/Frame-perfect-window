@@ -139,7 +139,7 @@ protected:
     }
 
     // =================================
-    // COLORED BUTTON CREATOR
+    // COLORED BUTTONS
     // =================================
 
     void addButton(
@@ -324,10 +324,7 @@ class $modify(MyBaseGameLayer, GJBaseGameLayer) {
         int button,
         bool isPlayer1
     ) {
-        if (
-            g_recording &&
-            PlayLayer::get() == this
-        ) {
+        if (g_recording && PlayLayer::get()) {
             g_inputs.push_back({
                 g_frame,
                 button,
@@ -437,5 +434,4 @@ class $modify(MyPauseLayer, PauseLayer) {
         openFramePerfect();
     }
 };
-
 
