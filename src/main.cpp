@@ -284,7 +284,7 @@ static void startRun(PlayLayer* pl) {
     g_reason.clear();
     g_stall = 0;
     g_lastFrame = -1;
-    g_lastPos = {0.f, 0.f};
+    g_lastPos = CCPoint(0.f, 0.f);
     if (pl->m_objectLayer) pl->m_objectLayer->removeChildByID("fp-trail");
     g_ours = true;
     pl->resetLevel();
@@ -744,5 +744,3 @@ class $modify(FPPauseLayer, PauseLayer) {
     }
     void onFP(CCObject*) { if (auto p = FPPopup::create()) p->show(); }
 };
-
- 
