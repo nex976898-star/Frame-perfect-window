@@ -51,6 +51,15 @@ static int64_t g_end = 0;
 static int64_t frameNow(GJBaseGameLayer* l) {
     return std::llround(l->m_gameState.m_levelTime * 240.0);
 }
+static float percentNow(PlayLayer* pl) {
+    float len = pl->m_levelLength;
+    if (len > 0.f && pl->m_player1)
+        return std::clamp(pl->m_player1->getPositionX() / len * 100.f, 0.f, 100.f);
+    return pl->getCurrentPercent();
+}
+static bool g_ours = false;        // true mientras el reinicio lo hace el mod
+static std::string g_reason;       // como se detecto la muerte
+static CCPoint g_lastPos = {0.f, 0.f};
 static int maxSide() { return g_fast ? 6 : 16; }
 
 // ---------------- Importar ----------------
@@ -189,20 +198,29 @@ static void showProgress(PlayLayer* pl) {
     hideProgress(pl);
     auto node = CCNode::create();
     node->setID("fp-progress");
-    auto add = [&](std::string const& text, float x, float y, float scale) {
+    auto strip = CCLayerColor::create({0, 0, 0, 150}, size.width, 66.f);
+    node->addChild(strip);
+    auto add = [&](std::string const& text, float y, float scale, ccColor3B color = {255, 255, 255}) {
         auto label = CCLabelBMFont::create(text.c_str(), "bigFont.fnt");
         label->setScale(scale);
-        label->setPosition({x, y});
+        label->setColor(color);
+        label->setPosition({size.width / 2, y});
         node->addChild(label);
     };
     float spent = std::chrono::duration<float>(std::chrono::steady_clock::now() - g_scanStart).count();
     auto eta = g_click == 0 ? std::string("?")
         : fmt::format("{}s", int(spent / g_click * (g_presses.size() - g_click)));
-    add(g_side == 0 ? fmt::format("Revisando el bot.. {}%", int(pl->getCurrentPercent()))
-        : fmt::format("Contando.. {}/{}", g_click, g_presses.size()), size.width / 2, 50.f, 0.45f);
-    add(fmt::format("ETA ~{}", eta), size.width / 2, 33.f, 0.45f);
-    add(fmt::format("click {} | prueba {} | frame {} | toca para cancelar",
-        g_click + 1, g_side == 0 ? 0 : g_offset, frameNow(pl)), size.width / 2, 12.f, 0.25f);
+    if (g_side == 0) {
+        add(fmt::format("Paso 1/2: revisando que el bot no muera  {}%", int(percentNow(pl))),
+            50.f, 0.4f, {255, 220, 120});
+        add(fmt::format("{} clicks en la macro", g_presses.size()), 32.f, 0.4f);
+    } else {
+        add(fmt::format("Paso 2/2: contando ventanas  {}/{}", g_click, g_presses.size()),
+            50.f, 0.4f, {120, 255, 190});
+        add(fmt::format("click {} de {}  |  ETA ~{}", g_click + 1, g_presses.size(), eta), 32.f, 0.4f);
+    }
+    add(fmt::format("{}  |  prueba {}  |  toca la pantalla para cancelar", g_name,
+        g_side == 0 ? 0 : g_offset), 12.f, 0.25f, {180, 180, 210});
     pl->addChild(node, 999);
 }
 
@@ -212,7 +230,10 @@ static void openMenu();
 static void finishScan(PlayLayer* pl, char const* title, char const* text) {
     g_scan = false;
     hideProgress(pl);
+    if (pl->m_objectLayer) pl->m_objectLayer->removeChildByID("fp-trail");
+    g_ours = true;
     pl->resetLevel();
+    g_ours = false;
     updateHUD(pl);
     pl->pauseGame(false);
     openMenu();
@@ -260,17 +281,22 @@ static int g_ticks = 0;
 static void startRun(PlayLayer* pl) {
     g_ticks = 0;
     g_dead = g_done = g_cancel = false;
+    g_reason.clear();
     g_stall = 0;
     g_lastFrame = -1;
+    g_lastPos = {0.f, 0.f};
+    if (pl->m_objectLayer) pl->m_objectLayer->removeChildByID("fp-trail");
+    g_ours = true;
     pl->resetLevel();
+    g_ours = false;
 }
 
 // Decide que probar despues de cada intento
 static void nextRun(PlayLayer* pl, bool survived) {
     if (g_side == 0) {
         if (!survived) {
-            int percent = static_cast<int>(pl->getCurrentPercent());
-            finishScan(pl, "El bot murio", fmt::format("Murio en {}%. No se analizo.", percent).c_str());
+            int percent = static_cast<int>(percentNow(pl));
+            finishScan(pl, "El bot murio", fmt::format("El bot murio en {}% ({}). No se analizo; revisa la macro.", percent, g_reason).c_str());
             return;
         }
         g_side = -1; g_offset = -1; g_window = 1;
@@ -351,9 +377,25 @@ class $modify(FPPlayLayer, PlayLayer) {
             auto frame = frameNow(this);
             g_stall = frame > g_lastFrame ? 0 : g_stall + 1;
             g_lastFrame = frame;
-            if (m_player1 && m_player1->m_isDead) g_dead = true;
+            if ((m_player1 && m_player1->m_isDead) || (m_player2 && m_player2->m_isDead)) {
+                g_dead = true;
+                if (g_reason.empty()) g_reason = "estado del jugador";
+            }
+            // estela blanca del recorrido, como en el otro contador
+            if (m_player1 && m_objectLayer) {
+                auto pos = m_player1->getPosition();
+                auto trail = static_cast<CCDrawNode*>(m_objectLayer->getChildByID("fp-trail"));
+                if (!trail) {
+                    trail = CCDrawNode::create();
+                    trail->setID("fp-trail");
+                    m_objectLayer->addChild(trail, 900);
+                }
+                if (g_lastPos.x != 0.f && std::abs(pos.x - g_lastPos.x) < 200.f)
+                    trail->drawSegment(g_lastPos, pos, 1.2f, {1.f, 1.f, 1.f, 1.f});
+                g_lastPos = pos;
+            }
             // al final del nivel el reloj se detiene: eso tambien cuenta
-            if (this->getCurrentPercent() >= 99.f || g_stall > 120 || ++g_ticks > (g_side == 0 ? g_macro.back().frame : g_end) / 4 + (g_side == 0 ? 14400 : 1200))
+            if (percentNow(this) >= 96.f || g_stall > 120 || ++g_ticks > (g_side == 0 ? g_macro.back().frame : g_end) / 4 + (g_side == 0 ? 14400 : 1200))
                 g_done = true;
             if (g_dead || g_done || frame >= g_end)
                 nextRun(this, !g_dead);
@@ -362,13 +404,22 @@ class $modify(FPPlayLayer, PlayLayer) {
     }
     void resetLevel() {
         PlayLayer::resetLevel();
+        // un reinicio que no hizo el mod durante el analisis es una muerte
+        if (g_scan && !g_ours) {
+            g_dead = true;
+            g_reason = "reinicio del juego";
+        }
         g_next = 0;
         g_shown = 0;
         if (m_objectLayer) clearMarks(this);
         if (g_watch) updateHUD(this);
     }
     void destroyPlayer(PlayerObject* player, GameObject* object) {
-        if (g_scan && object != m_anticheatSpike) { g_dead = true; return; }
+        if (g_scan && object != m_anticheatSpike) {
+            g_dead = true;
+            g_reason = "choque";
+            return;
+        }
         PlayLayer::destroyPlayer(player, object);
     }
     void levelComplete() {
@@ -693,4 +744,5 @@ class $modify(FPPauseLayer, PauseLayer) {
     }
     void onFP(CCObject*) { if (auto p = FPPopup::create()) p->show(); }
 };
+
  
