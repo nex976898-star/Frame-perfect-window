@@ -10,6 +10,7 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <functional>
 #include <iterator>
 
@@ -47,15 +48,19 @@ static bool g_fast = true, g_watch = false, g_scan = false;
 static bool g_dead = false, g_done = false;
 static int g_side = 0, g_offset = 0, g_window = 1; // side: 0 base, -1 antes, 1 después
 static int64_t g_end = 0;
+static int64_t g_target = 0; // frame (240 Hz) en que la macro completa el nivel
+struct Snap { int64_t frame; Ref<CheckpointObject> cp; };
+static std::vector<Snap> g_snaps;
+static std::chrono::steady_clock::time_point g_lastUpdate = std::chrono::steady_clock::now();
+static void* g_wdOwner = nullptr;
 
 static int64_t frameNow(GJBaseGameLayer* l) {
     return std::llround(l->m_gameState.m_levelTime * 240.0);
 }
 static float percentNow(PlayLayer* pl) {
-    float len = pl->m_levelLength;
-    if (len > 0.f && pl->m_player1)
-        return std::clamp(pl->m_player1->getPositionX() / len * 100.f, 0.f, 100.f);
-    return pl->getCurrentPercent();
+    if (g_macro.empty()) return 0.f;
+    float total = g_target > 0 ? float(g_target) : float(g_macro.back().frame + 480);
+    return std::clamp(100.f * frameNow(pl) / total, 0.f, 100.f);
 }
 static bool g_ours = false;        // true mientras el reinicio lo hace el mod
 static std::string g_reason;       // como se detecto la muerte
@@ -129,6 +134,15 @@ static std::string importFile(std::filesystem::path const& path) {
         [](Ev const& a, Ev const& b) { return a.frame < b.frame; });
     for (size_t i = 0; i < g_macro.size(); ++i)
         if (g_macro[i].down) g_presses.push_back(i);
+    {
+        // la duracion puede venir en segundos o en frames: se elige la que cuadra con los clicks
+        double lastRaw = 0;
+        for (auto const& in : replay.inputs) lastRaw = std::max<double>(lastRaw, double(in.frame));
+        double dur = replay.duration;
+        double frames = dur >= lastRaw * 0.8 ? dur * 240.0 / replay.framerate : dur * 240.0;
+        int64_t last = g_macro.empty() ? 0 : g_macro.back().frame;
+        g_target = std::max<int64_t>(int64_t(frames), last + 120);
+    }
 
     bool saved = loadResults();
     if (auto pl = PlayLayer::get()) {
@@ -213,13 +227,13 @@ static void showProgress(PlayLayer* pl) {
     if (g_side == 0) {
         add(fmt::format("Paso 1/2: revisando que el bot no muera  {}%", int(percentNow(pl))),
             50.f, 0.4f, {255, 220, 120});
-        add(fmt::format("{} clicks en la macro", g_presses.size()), 32.f, 0.4f);
+        add(fmt::format("{} clicks en la macro  |  {} estados guardados", g_presses.size(), g_snaps.size()), 32.f, 0.4f);
     } else {
         add(fmt::format("Paso 2/2: contando ventanas  {}/{}", g_click, g_presses.size()),
             50.f, 0.4f, {120, 255, 190});
         add(fmt::format("click {} de {}  |  ETA ~{}", g_click + 1, g_presses.size(), eta), 32.f, 0.4f);
     }
-    add(fmt::format("{}  |  prueba {}  |  toca la pantalla para cancelar", g_name,
+    add(fmt::format("{}  |  prueba {}  |  toca la pantalla o pausa para cancelar", g_name,
         g_side == 0 ? 0 : g_offset), 12.f, 0.25f, {180, 180, 210});
     pl->addChild(node, 999);
 }
@@ -229,6 +243,7 @@ static void openMenu();
 // Termina: quita la pantalla, reinicia y pausa para que no se trabe
 static void finishScan(PlayLayer* pl, char const* title, char const* text) {
     g_scan = false;
+    g_snaps.clear();
     hideProgress(pl);
     if (pl->m_objectLayer) pl->m_objectLayer->removeChildByID("fp-trail");
     g_ours = true;
@@ -274,20 +289,66 @@ static bool prepareRun() {
     g_end = g_click + 1 < g_presses.size()
         ? g_macro[g_presses[g_click + 1]].frame + 30
         : press.frame + 240;
+    if (g_target > 0) g_end = std::max<int64_t>(std::min<int64_t>(g_end, g_target - 60), moved + 10);
     return true;
 }
 
 static int g_ticks = 0;
+
+// Estados guardados del juego durante la primera pasada, para no empezar
+// cada prueba desde el principio del nivel
+
+// hay algun boton mantenido justo antes de este cuadro?
+static bool heldBefore(int64_t frame) {
+    std::map<std::pair<int, bool>, bool> held;
+    for (auto const& e : g_macro) {
+        if (e.frame >= frame) break;
+        held[{e.button, e.p1}] = e.down;
+    }
+    for (auto const& entry : held)
+        if (entry.second) return true;
+    return false;
+}
+
+static void maybeSnap(PlayLayer* pl) {
+    auto frame = frameNow(pl);
+    if (!g_snaps.empty() && frame - g_snaps.back().frame < 120) return;
+    if (heldBefore(frame)) return;
+    if (auto cp = pl->createCheckpoint())
+        g_snaps.push_back({frame, Ref<CheckpointObject>(cp)});
+}
+
 static void startRun(PlayLayer* pl) {
     g_ticks = 0;
     g_dead = g_done = g_cancel = false;
     g_reason.clear();
     g_stall = 0;
     g_lastFrame = -1;
-    g_lastPos = CCPoint(0.f, 0.f);
-    if (pl->m_objectLayer) pl->m_objectLayer->removeChildByID("fp-trail");
     g_ours = true;
-    pl->resetLevel();
+    g_next = 0;
+    if (g_side == 0) {
+        g_snaps.clear();
+        pl->resetLevel();
+        g_ours = false;
+        return;
+    }
+    // el estado guardado mas cercano antes de lo que se va a mover
+    int64_t limit = g_macro[g_presses[g_click]].frame - maxSide() - 2;
+    Snap const* use = nullptr;
+    for (auto const& snap : g_snaps)
+        if (snap.frame <= limit) use = &snap;
+    if (!use) {
+        pl->resetLevel(); // click muy cerca del inicio: desde cero
+        g_ours = false;
+        return;
+    }
+    pl->loadFromCheckpoint(use->cp.data());
+    pl->m_gameState.m_levelTime = use->frame / 240.0;
+    while (g_next < g_run.size() && g_run[g_next].frame < use->frame) ++g_next;
+    g_injecting = true; // soltar botones por si quedo alguno apretado
+    pl->handleButton(false, 1, true);
+    pl->handleButton(false, 1, false);
+    g_injecting = false;
     g_ours = false;
 }
 
@@ -295,8 +356,8 @@ static void startRun(PlayLayer* pl) {
 static void nextRun(PlayLayer* pl, bool survived) {
     if (g_side == 0) {
         if (!survived) {
-            int percent = static_cast<int>(percentNow(pl));
-            finishScan(pl, "El bot murio", fmt::format("El bot murio en {}% ({}). No se analizo; revisa la macro.", percent, g_reason).c_str());
+            finishScan(pl, "El bot murio", fmt::format("El bot murio en el segundo {:.1f} ({}). No se analizo; revisa la macro.",
+                frameNow(pl) / 240.0, g_reason).c_str());
             return;
         }
         g_side = -1; g_offset = -1; g_window = 1;
@@ -362,8 +423,31 @@ class $modify(FPGameLayer, GJBaseGameLayer) {
     }
 };
 
+// procesa el final de una prueba cuando el juego ya no actualiza solo
+static void processEnd(PlayLayer* pl) {
+    if (g_scan && (g_dead || g_done)) nextRun(pl, !g_dead);
+}
+
 class $modify(FPPlayLayer, PlayLayer) {
+    // vigila que el analisis no se quede parado (por ejemplo al final del nivel)
+    void watchdog(float) {
+        if (!g_scan) return;
+        if (g_cancel) {
+            finishScan(this, "Cancelado", "Analisis detenido.");
+            return;
+        }
+        if (std::chrono::steady_clock::now() - g_lastUpdate > std::chrono::milliseconds(1500)) {
+            g_done = true; // el juego dejo de actualizar: el nivel termino
+            g_lastUpdate = std::chrono::steady_clock::now();
+            processEnd(this);
+        }
+    }
     void update(float dt) {
+        g_lastUpdate = std::chrono::steady_clock::now();
+        if (g_wdOwner != this) {
+            g_wdOwner = this;
+            this->schedule(schedule_selector(FPPlayLayer::watchdog), 0.25f);
+        }
         if (!g_scan) { PlayLayer::update(dt); return; }
         // trabaja unos milisegundos y deja que la pantalla responda
         auto start = std::chrono::steady_clock::now();
@@ -381,23 +465,16 @@ class $modify(FPPlayLayer, PlayLayer) {
                 g_dead = true;
                 if (g_reason.empty()) g_reason = "estado del jugador";
             }
-            // estela blanca del recorrido, como en el otro contador
-            if (m_player1 && m_objectLayer) {
-                auto pos = m_player1->getPosition();
-                auto trail = static_cast<CCDrawNode*>(m_objectLayer->getChildByID("fp-trail"));
-                if (!trail) {
-                    trail = CCDrawNode::create();
-                    trail->setID("fp-trail");
-                    m_objectLayer->addChild(trail, 900);
-                }
-                if (g_lastPos.x != 0.f && std::abs(pos.x - g_lastPos.x) < 200.f)
-                    trail->drawSegment(g_lastPos, pos, 1.2f, {1.f, 1.f, 1.f, 1.f});
-                g_lastPos = pos;
+            if (g_side == 0) {
+                if (!g_dead) maybeSnap(this);
+                // el bot ya hizo todos sus clicks y sobrevivio 2 segundos mas
+                int64_t stop = g_macro.back().frame + 480;
+                if (g_target > 0) stop = std::min<int64_t>(stop, g_target - 60); // antes de la animacion final
+                if (frame >= stop) g_done = true;
             }
-            // al final del nivel el reloj se detiene: eso tambien cuenta
-            if (percentNow(this) >= 96.f || g_stall > 120 || ++g_ticks > (g_side == 0 ? g_macro.back().frame : g_end) / 4 + (g_side == 0 ? 14400 : 1200))
+            if (g_stall > 120 || ++g_ticks > (g_side == 0 ? g_macro.back().frame : g_end) / 4 + 2400)
                 g_done = true;
-            if (g_dead || g_done || frame >= g_end)
+            if (g_dead || g_done || (g_side != 0 && frame >= g_end))
                 nextRun(this, !g_dead);
         } while (g_scan && std::chrono::steady_clock::now() - start < budget);
         if (g_scan) showProgress(this);
@@ -426,8 +503,14 @@ class $modify(FPPlayLayer, PlayLayer) {
         if (g_scan) { g_done = true; return; }
         PlayLayer::levelComplete();
     }
+    // pausar (boton o tecla atras) cancela el analisis
+    void pauseGame(bool p0) {
+        if (g_scan) { g_cancel = true; return; }
+        PlayLayer::pauseGame(p0);
+    }
     void onQuit() {
         g_scan = g_watch = false;
+        g_snaps.clear();
         PlayLayer::onQuit();
     }
 };
